@@ -1,0 +1,6 @@
+profiles:
+  esp32s3:
+    notes: Continuous flush loop copy of toilet_kat_change (core 3.3.3). Case 13 restarts case 0.
+    fqbn: esp32:esp32:esp32s3:CDCOnBoot=cdc,CPUFreq=240,DebugLevel=info,DFUOnBoot=default,FlashMode=dio,FlashSize=16M,LoopCore=1,EventsCore=1,JTAGAdapter=default,PSRAM=opi,USBMode=hwcdc,ZigbeeMode=default
+    platforms:
+      - platform: esp32:esp32 (3.3.3)

@@ -74,6 +74,20 @@ Rationale:
 - Deliberately separate from `ERROR_CODE 3` so field logs distinguish "above process target margin" vs "above hardware absolute limit".
 - Default 200 °C provides headroom above normal operating temps (~140 °C) while still bounding worst-case heating.
 
+## Mid-flush main thermistor disconnect (`ERROR_CODE 11`)
+
+Behavior:
+
+- While `isFlushing`, every `loop()` iteration in `checkHeaterRuntimeSafety()` (before the `MAX_TEMP_FAILSAFE_C` check) calls `isHardwareLikelyDisconnectedForUserAction()` twice back-to-back in that same function — same open-circuit helper as button/homing gates (`readMainThermistorResistanceOhms() > HARDWARE_DISCONNECT_RESISTANCE_OHMS`), not a temperature threshold.
+- If both reads in that call are disconnected, the flush aborts immediately on that `loop()` pass (`ERROR_CODE = 11`, `thermistor_disconnected`, `stopEverything()`, LED index 11 / buzzer via `LEDErrorCode()`) before `updateHeaterPID()` or `flushSequence()` run, so cooling-step false cold cannot start the open motor on the same pass. Blocking like other flush errors except advisory code 6.
+- Applies for the whole flush (heat and cool-down), so a held-open ADC cannot keep the heater on or let flush step 7 treat a false cold reading as safe to open the jaw.
+- Cancel-recovery (`abortFlushForCancel()` / case 14) is not used: that path trusts thermistor temperature and would open the mechanism on the same false cold reading.
+
+Rationale:
+
+- Field failure: pin at ADC full scale reads as ~−214 °C, so relative overheat and absolute max-temp guards never trip; the heater can run until wall time and the cool-open step can release the jaw while the bag is still hot.
+- `stopEverything()` leaves the mechanism where it is instead of driving open on bogus temperature.
+
 ## Heater fail-safe firmware (crash and runaway monitoring)
 
 ![Heater fail-safe boot and main-loop flow](docs/heater_failsafe_flow.png)
@@ -89,6 +103,8 @@ Behavior:
 - Boot check: current with GPIO off → MOSFET short suspicion.
 - Runtime: sustained current with GPIO off; configurable continuous PWM on-time cap via `heaterAbsoluteMaxOnS` (default 200 s, BLE/EEPROM parameter) → `ERROR_CODE 8` (`heater_absolute_max_on`). Timer tracks uninterrupted `heaterOutputOn` (duty > 0) and resets when PWM returns to 0 — a continuous-on backstop, not cumulative session time. Distinct from `maxHeaterWallTimeS` (flush step 6 process timeout, `ERROR_CODE 6`).
 - Runtime: absolute thermistor ceiling via `MAX_TEMP_FAILSAFE_C` in `checkHeaterRuntimeSafety()` → `ERROR_CODE 9` (`heater_max_temp_failsafe`).
+- Runtime: main thermistor open during flush (two back-to-back disconnect reads in one `checkHeaterRuntimeSafety()` call, abort before PWM/flush motion that pass) → `ERROR_CODE 11` (`thermistor_disconnected`); `stopEverything()` without cancel-recovery.
+- Flush refused or aborted with `ERROR_CODE 10` (`task_wdt_unhealthy`) when the Arduino loop task is not subscribed to the task watchdog (init/re-init failed, pending flush re-init after `ENABLE_TASK_WDT`, or `esp_task_wdt_status` not `ESP_OK`). Boot `initTaskWatchdog()` and flush `ensureTaskWatchdogForFlush()` both retry up to `TASK_WDT_INIT_MAX_ATTEMPTS` (3) with `TASK_WDT_INIT_RETRY_DELAY_MS` (50 ms) between attempts. Case 0 runs ensure then a health check before battery/heater preflight or motors; a failed re-init does not clear `taskWatchdogPendingFlushReinit`. While `isFlushing`, the same health check runs before heater PWM updates and cancels like over-temp (`stopEverything()` + LED) without further re-init retries. Idle, homing, manual feed, and boot heater test are out of scope. 5 s TWDT timeout, `trigger_panic`, and BLE `DISABLE_TASK_WDT` / `ENABLE_TASK_WDT` are unchanged.
 - Case 6 motor cuts and cold-boot motor homing are non-blocking so safety checks and TWDT feeding continue.
 - Flush blocked until `motorHomingActive` is false and `motorHomingDeferred` is false.
 - Light sleep: explicit `heaterOff()` before sleep.
@@ -129,7 +145,7 @@ Behavior:
 - **Loaded VMON preflight** (`measureBatteryUnderLoad`, legacy helper): still available for single-step tests; boot/flush/homing paths now use `assessBatteryUsable` instead of idle % plus light-duty-only load test.
 - **Boot brownout streak**: RTC `BrownoutRtc` counter increments on brownout reset; when streak ≥ `BROWNOUT_STREAK_LIMIT`, boot heater test is skipped.
 - **Ramped boot heater test** (`testHeaterCurrent`): PWM ramps up to assessed `capDuty` instead of always targeting full duty at boot.
-- **Flush case 0 gates**: preflight (usable battery assess, motor faults, heater current test) before entering the flush sequence; failures latch `ERROR_CODE 2` via `latchLowBatteryStop`.
+- **Flush case 0 gates**: preflight (task WDT healthy/subscribed, usable battery assess, motor faults, heater current test) before entering the flush sequence; WDT failure latches `ERROR_CODE 10`; battery failures latch `ERROR_CODE 2` via `latchLowBatteryStop`.
 - **Runtime heater cap** (`updateHeaterPID`): PID output limited by `getHeaterPwmCapForVoltage()` on live VMON each tick.
 - **Runtime low-voltage debounce** (`checkRuntimeSagDebounced`): requires `RUNTIME_SAG_STRIKES` consecutive VMON samples below `minLoadedBatteryV` before latching low battery mid-heat (absolute floor, not delta sag).
 - **M1/heater mutual exclusion**: heater is not armed until case 5 close completes (end of case 5 before case 6); `isM1MotorActive()` blocks heater PID while M1 runs; heat timers pause during M1 motion.
@@ -183,22 +199,21 @@ Rationale:
 
 See also **Brownout and low-battery voltage guard** above for loaded VMON preflight, brownout streak, and M1/heater mutual exclusion.
 
-## BLE timeout behavior when clients stay connected
+## BLE stay-on-while-awake (deep sleep tears down radio)
 
-BLE auto-shutdown now uses an idle timer that respects serial streaming state:
+BLE remains initialized and advertising whenever the device is awake:
 
-- If serial streaming is active, BLE remains enabled and the idle timer is continuously refreshed.
-- If serial streaming is not active, BLE can auto-shutdown after 10 minutes even if a client remains connected (to close accidental idle connections).
-- After wake from sleep, BLE is initialized and advertised again with a fresh idle timer, so maintenance tools can reconnect without requiring a power cycle.
-- When streaming stops or the client disconnects, BLE timeout behavior resumes from the idle timer and is re-evaluated continuously in the main loop.
+- While awake, there is no separate BLE idle timeout; clients can connect/reconnect at any time.
+- On disconnect, advertising restarts so the device stays discoverable.
+- On inactivity deep sleep entry, BLE is torn down via `shutdownBleForPowerDown("inactivity_deep_sleep")` before `esp_deep_sleep_start()`.
+- After wake from deep sleep (GPIO2), BLE is re-initialized and advertised again (including a short post-wake advertising guard).
+- DEV mode disables inactivity deep sleep; BLE behavior while awake is the same as normal mode.
 
 Rationale:
 
-- Preserve active diagnostics sessions: live serial monitoring should not be interrupted by a background BLE timeout.
-- Avoid accidental battery drain: a forgotten/stale BLE connection without streaming should not keep radio power on indefinitely.
-- Keep wake behavior serviceable: every wake should reopen the normal diagnostics/configuration window while retaining the 10-minute idle shutdown.
-- Match operator intent: starting serial stream is treated as explicit "keep BLE alive" activity.
-- Keep behavior predictable after session end: once streaming/disconnect transitions the link to idle, the same 10-minute idle shutdown policy applies.
+- Keep the app discoverable while the unit is awake (including cases that block deep sleep, such as charging).
+- Put radio power savings on the existing inactivity deep-sleep path instead of a separate BLE-only kill that left the MCU awake without advertising.
+- Keep wake behavior serviceable: every wake reopens the normal diagnostics/configuration window.
 - Improve shutdown safety: BLE send paths are guarded by `bleEnabled`, and streaming/connection state is cleared before BLE deinit to avoid stale-notify behavior during shutdown.
 
 ## Open microswitch latch during flush (cases 8–10)
@@ -224,7 +239,19 @@ During the post-cooling open phase, firmware uses `openSwitchLatched` to record 
 
 - The close microswitch near the heater **must be closed and held closed** for safe sealing and heating. Case 5 requires the switch to read LOW and additionally confirms M1 load current (`> 0.5 A`) before stopping the close motor and advancing.
 - If the close switch opens again, the mechanism is no longer in a verified sealed state; firmware should not treat a momentary close as completion. A latch on the close side would incorrectly allow progression after the mechanism had opened.
-- Close-phase timeout is enforced in case 5 via `motorStartMillis` and `maxOpeningTime` (default 16.5 s).
+- Close-phase timeout is enforced in case 5 via `motorStartMillis` and `maxOpeningTime` (default 16.5 s). If that timeout expires with stall current (`> 0.5 A`) and the close switch still HIGH, M1 reverses open for 2 s (or until the open switch) before ERROR_CODE 1 abort, so a trapped object can be removed. Timeout without stall current still stops in place.
+
+## M1 jam reverse on stall
+
+A trap mid-travel used to leave M1 stopped at the jam (close timeout or open timeout). Firmware now backs M1 up for 2 s opposite the last move, then aborts with ERROR_CODE 1. Successful close clamp and successful open endstop are unchanged.
+
+**Close (flush case 5, homing partial-close):** stall at the sealed endstop is expected (`close switch LOW` + current `> 0.5 A`). Firmware does **not** reverse early on current. At `maxOpeningTime`, if the close switch is still HIGH **and** current is above `0.5 A`, treat as a jam: reverse open (`setM1Speed(-400)`) for `M1_JAM_REVERSE_MS` (2 s), then abort. Timeout with no stall current keeps the previous stop-in-place ERROR 1. On that case 5 timeout, before jam reverse or the stop-in-place ERROR 1, firmware writes one SPIFFS `logError` line: `case5_timeout close_sw=<0|1> m1A=<amps> cause=<jam_stall|switch_open_no_stall|switch_closed_low_current|switch_closed_high_current>`. `close_sw` is 1 when the close pin reads LOW. `LEDErrorCode` still also logs `motor_timeout` on the ERROR 1 path. Case 6 cut/strain pulses are excluded (intentional stall already closed).
+
+**Open (flush cases 8/10 while M1 is still running, homing open-full):** opening should not stall. If current stays above `0.5 A` while the open switch is still HIGH, reverse close (`setM1Speed(400)`) for 2 s **immediately**, then abort. Ignore the first `300 ms` after open starts (inrush) and require `150 ms` of high current before firing. If current never spikes, the existing `maxOpeningTime` timeout still stops in place.
+
+**Reverse completion:** stop M1, `ERROR_CODE = 1`, `stopEverything()`, LED error. No auto-retry. If the opposite endstop hits during reverse, stop M1 early instead of driving into the stop.
+
+**Control panel:** a button press during a flush still cancels the flush (`acceptFlushCancel()`), which stops the cycle, including an in-progress jam reverse. A dual-press that is only a battery read does not call `stopEverything()`, so homing, manual feed, and jam reverse keep running. Fault paths (over-temp, motor fault, low-battery latch) may still call `stopEverything()`.
 
 ## Flush cancel recovery
 
@@ -260,9 +287,9 @@ During an active flush, the user can cancel via control panel input (button 1, b
 
 **Guards**:
 
-- New flush start remains blocked while `isFlushing` (including case 14) or `motorHomingActive`.
+- New flush start remains blocked while `isFlushing` (including case 14) or `motorHomingActive`, while homing is deferred, and unless the mechanism is fully open (`microswitchOpenPin` LOW). If the user holds flush and the mechanism is not open, firmware logs once per press `Flush blocked: mechanism not in open state` and does not set `isFlushing`.
 - Dual-button press during flush uses `acceptFlushCancel()` (same recovery as single-button cancel), not `stopEverything()`.
-- Dual-button press while busy but not flushing (manual feed, homing, etc.) uses `stopEverything()` as a hard stop.
+- Dual-button press when not flushing displays the battery level and does not call `stopEverything()`. Homing, manual feed, and jam reverse keep running.
 - Fault paths and OTA enable still use `stopEverything()`, which clears `cancelRecoveryHomingPending`.
 - Normal flush post-open tail (cases 8–13) is never entered on cancel recovery.
 
@@ -297,7 +324,7 @@ The firmware persists error codes, crashes, brownouts, and runtime faults to a f
 **What is logged**:
 
 - **Reset/crash/brownout**: `esp_reset_reason()` at boot for unexpected resets (panic, WDT, brownout, SDIO). Normal power-on and software resets are skipped.
-- **Runtime errors**: When `LEDErrorCode()` is called (ERROR_CODE 1–5, 7–9) or when error 6 is logged via `logError()` in flush step 6: motor timeout, low battery, heater overheat, motor fault, heater current fail, heater max wall time (advisory), EEPROM invalid.
+- **Runtime errors**: When `LEDErrorCode()` is called (ERROR_CODE 1–5, 7–10) or when error 6 is logged via `logError()` in flush step 6: motor timeout, low battery, heater overheat, motor fault, heater current fail, heater max wall time (advisory), EEPROM invalid, task WDT unhealthy.
 - **EEPROM invalid (ERROR_CODE 7)**: Full reason from `enterEEPROMInvalidErrorState()`. Steady LED 7 indicator; **blocks flush** at preflight until recovered via verified BLE param write.
 - **OTA failures**: When `setOTAState(OTA_ERROR)` is invoked.
 - **OTA boot diagnostics**: `ota_boot`, `ota_boot_fail`, `ota_rollback`, `ota_boot_ok`, `ota_spiffs_capture` while verifying or running a recently OTA-installed partition. NVS snapshot available via `GET_OTA_DIAG`.
@@ -344,7 +371,7 @@ Update logic (single component update over BLE):
    - `current_version = new_version`
    - `current_description = new_description`
    - `install_date = new_install_date` (ISO 8601)
-5. Persist and verify write success before ACK.
+5. Persist to SPIFFS (`/hw_matrix_active.bin` + `/hw_matrix_lkg.bin`) and verify the write before ACK.
 
 Rationale:
 
@@ -352,53 +379,48 @@ Rationale:
 - Supports practical rollback decisions by preserving immediate historical context on-device.
 - Keeps storage bounded and deterministic by retaining one previous snapshot per component (instead of unbounded history).
 - Provides consistent parsing/sorting across firmware and Python tools by standardizing date format to ISO 8601.
+- **SPIFFS, not NVS:** the NVS partition is 16 KB. Each matrix blob is ~2.6 KB; storing active + last-good and then rewriting both requires a second copy before the old pages can be erased. After EEPROM, OTA diag, and (legacy) HWCFG occupancy, `nvs_set_blob` returns `ESP_ERR_NVS_NOT_ENOUGH_SPACE` and `SET_HW_COMPONENT` fails with `PERSIST_FAIL` (seen when switching CONTROL_PANEL 2.2 → 2.0). HWCFG already moved to SPIFFS for the same reason. Firmware ≥ 4.2.8 writes the matrix to SPIFFS, migrates any NVS copy on boot, then erases the NVS keys.
 
-## Control panel pinout versioning (CONTROL_PANEL v5 vs v6)
+## Control panel pinout versioning (CONTROL_PANEL silk 2.0 / 2.2)
 
 The control panel uses an MCP23017 I/O expander (I2C `0x20`) for LEDs and button inputs.
 
 **Background**:
 
-- Original control panel **v5** had a pin-assignment bug on the MCP: button 2 was wired to MCP pin 15 (GPB7, output-only on this design), and button 1 was routed directly to ESP32 **GPIO2** for wake and flush.
-- Revised control panel **v6** moves both buttons to valid MCP input pins (button 1 → MCP pin 6 / GPA6, button 2 → MCP pin 14 / GPB6) and adds a **diode-OR** so either button pulls **SW1** (GPIO2) low to wake the main board from sleep.
+- Silk **2.0** (matrix version `"2.0"`, migrated from legacy stored `"5"` on first boot of firmware ≥ 4.2.7): flush on ESP32 **GPIO2**, feed on MCP pin 15, original 14-LED map.
+- Silk **2.2** (matrix version `"2.2"`, schematic “Control Panel V6.2”): same LED map as 2.0; flush on MCP pin 7, feed on MCP pin 15; both buttons diode-OR onto GPIO2 for wake/trust only.
+- An earlier firmware experiment (`CONTROL_PANEL` version `"6"`, `ledPinsV6`, MCP6/MCP14) remains **dormant** in code — it is not used for silk 2.2 and must not be offered in the app.
 
 **Pinout table** (firmware read paths):
 
-| Function | CONTROL_PANEL v5 (legacy) | CONTROL_PANEL v6 (new) |
-|----------|---------------------------|------------------------|
-| Button 1 (flush) | ESP32 GPIO2 | MCP23017 pin 6 |
-| Button 2 (feed) | MCP23017 pin 15 | MCP23017 pin 14 |
-| Wake / light sleep | GPIO2 (button 1 only) | GPIO2 via diode-OR (both buttons) |
-| LED MCP pins (UI indices 3 and 5) | MCP 14, MCP 6 | MCP 15, MCP 7 |
+| Function | Silk 2.0 (`"2.0"`) | Silk 2.2 (`"2.2"`) | Dormant v6 (`"6"`) |
+|----------|--------------------|--------------------|--------------------|
+| Button 1 (flush) | ESP32 GPIO2 | MCP23017 pin 7 | MCP23017 pin 6 |
+| Button 2 (feed) | MCP23017 pin 15 | MCP23017 pin 15 | MCP23017 pin 14 |
+| Wake / light sleep | GPIO2 (flush only) | GPIO2 via diode-OR (either button) | GPIO2 via diode-OR |
+| LED map | `ledPinsV2_0` (original) | `ledPinsV2_0` (same as 2.0) | `ledPinsV6` (remapped UI 3/5) |
 
-Full 14-LED UI-order tables in firmware:
-
-- **v5** (`ledPinsV5`): `{1, 9, 13, 14, 10, 6, 11, 12, 8, 0, 2, 3, 4, 5}`
-- **v6** (`ledPinsV6`): `{1, 9, 13, 15, 10, 7, 11, 12, 8, 0, 2, 3, 4, 5}`
-
-On v6, MCP pins 6 and 14 are reserved for buttons; the two LEDs that were on MCP 14 and 6 in v5 move to MCP 15 (GPB7) and 7 (GPA7).
+Full 14-LED UI-order table for production silk 2.0 / 2.2 (`ledPinsV2_0`): `{1, 9, 13, 14, 10, 6, 11, 12, 8, 0, 2, 3, 4, 5}`
 
 **Firmware behavior**:
 
-- Pinout is selected from the on-device hardware matrix component `CONTROL_PANEL` (`5` = legacy, `6` = new). Unknown versions default to v5 for backward compatibility with deployed units.
-- LED I/O uses `getLedPin(uiIndex)` to resolve the active `ledPinsV5` / `ledPinsV6` table; MCP LED outputs are configured separately from button inputs so v6 never drives pins 6/14 as LEDs.
-- Button state for flush/feed/battery gestures is read through version-aware helpers; GPIO2 is **not** used for flush/feed discrimination on v6 (reading GPIO2 there would falsely report button 1 when button 2 is pressed, because both share the wake line). GPIO2 **is** still used for wake, light/deep sleep, and BLE trust confirmation on all panel versions.
-- Deep sleep and inactivity light sleep continue to wake on GPIO2 LOW for both versions; on v6 this is correct because hardware ORs both switches onto SW1.
-- Optional compile-time `CONTROL_PANEL_PINOUT_OVERRIDE` (5 or 6) forces pinout during development without changing NVS.
+- Pinout is selected from the on-device hardware matrix `CONTROL_PANEL` version (`"2.0"`, `"2.2"`, or dormant `"6"`). Unknown / not-yet-migrated `"5"` falls back to V2.0 pinout; firmware one-time migrates stored `"5"` → `"2.0"` on matrix load.
+- On silk **2.2**, flush/feed/battery dual-press and DEV hold use `readControlPanelButton1()` / `readControlPanelButton2()` (MCP7 + MCP15). GPIO2 is wake/trust/sleep only — never used to discriminate flush vs feed on 2.2.
+- On silk **2.0**, flush uses GPIO2 and feed uses MCP15; dual-button gestures require GPIO2 **and** MCP15.
+- LED I/O uses `getLedPin(uiIndex)` → `ledPinsV2_0` for both 2.0 and 2.2.
+- Optional compile-time `CONTROL_PANEL_PINOUT_OVERRIDE`: `0` = matrix; `20` = 2.0; `22` = 2.2; `6` = dormant v6.
 
 **Configuration paths**:
 
-- **Field / production**: `SET_HW_COMPONENT:CONTROL_PANEL|...` or full HWCFG apply (`HWCFG_APPLY_CHANGE`) after setting `CONTROL_PANEL` version to `6`. Reconfigures MCP button inputs and LED outputs immediately when MCP is available.
-- **Development**: `#define CONTROL_PANEL_PINOUT_OVERRIDE 6` at top of firmware.
+- **Field / production**: App SUPPORT MODE (`SET_HW_COMPONENT:CONTROL_PANEL:<ver>:<YYYY-MM-DD>:CONTROL INTERFACE FOR DEVICE`, where `<ver>` is `2.0` or `2.2`) or HWCFG apply. Requires firmware ≥ 4.2.7 for `"2.2"`.
+- **Development**: `-DCONTROL_PANEL_PINOUT_OVERRIDE=22` (or `20` / `6`) at build.
 
 **Rationale**:
 
-- **Single firmware binary**: one image supports both board revisions; pinout is data (hardware matrix version), not a separate build.
-- **Safe default**: factory default remains v5 so existing installed base is unaffected until a technician explicitly records a v6 panel.
-- **Separation of wake vs logic**: wake stays on GPIO2 (RTC-capable, already integrated with sleep paths); distinct button actions on v6 require MCP reads on the corrected pins.
-- **Hardware matrix integration**: reuses existing offline component versioning, previous-version history, and BLE tooling rather than a new config mechanism.
-- **Pin-only HWCFG**: v6 is a wiring change, not a parameter change; empty parameter profiles are permitted for `CONTROL_PANEL` so apply does not require dummy tuning values.
-- **Field serviceability**: boot log and BLE serial report active pinout so support can confirm configuration matches the physical panel installed.
+- **Single firmware binary**: one image supports both silk revisions; pinout is data in the hardware matrix.
+- **Factory default**: boards with no stored matrix are initialized to `"2.2"`. A stored `"2.0"`, `"2.2"`, or `"6"` is left unchanged on update. Legacy stored `"5"` still migrates to `"2.0"`.
+- **Separation of wake vs logic on 2.2**: GPIO2 stays on the RTC wake path; MCP reads distinguish flush from feed.
+- **No v6 remap for 2.2**: silk 2.2 keeps the original LED map; only button MCP pins change.
 
 ## BLE trust confirmation uses GPIO2 (SW1), not version-aware button reads
 
@@ -407,37 +429,47 @@ The BLE trust handshake requires a physical button press near the device before 
 **Behavior**:
 
 - Firmware always reads ESP32 **GPIO2** (`controlPanelWake` / connector **SW1**) to confirm trust during `TRUST_WAITING`, regardless of `CONTROL_PANEL` version.
-- **v5**: GPIO2 is wired to the flush button only; only flush confirms trust.
-- **v6**: GPIO2 is driven by a diode-OR from both panel buttons; either button confirms trust. Flush vs feed for normal operation still uses MCP pins 6 and 14 respectively.
+- **Silk 2.0**: GPIO2 is wired to the flush button only; only flush confirms trust.
+- **Silk 2.2**: GPIO2 is driven by a diode-OR from both panel buttons; either button confirms trust. Flush vs feed for normal operation uses MCP pins 7 and 15 respectively.
 - Trust is a proximity gate, not a flush action; using GPIO2 keeps pairing compatible with all control panel revisions and aligned with wake/sleep paths (no MCP dependency for trust).
 
 **Rationale**:
 
-- One stable confirmation signal across v5 and v6 without duplicating pinout logic in the trust path.
-- Matches hardware wake wiring on v6 (both buttons already pull SW1 low).
+- One stable confirmation signal across silk 2.0 and 2.2 without duplicating pinout logic in the trust path.
+- Matches hardware wake wiring on 2.2 (both buttons already pull SW1 low).
 - Avoids trust failures when MCP expander reads differ from the GPIO2 wake line.
+
+## Flush owns control-panel LEDs until complete, cancel, or abort
+
+Flush progress is the only LED owner while `isFlushing` or `flushCancelRecoveryActive`. Idle writers (trust timeout/confirm, OTA/trust `slowCircleLeds()`, battery-display exit) must not blank the panel during that window. Trust **flags** still reset on connect/disconnect; the matching LED clear waits until `loop()` and only runs when the flush does not own the panel.
+
+Each 90 ms progress tick advances the remaining bar (HIGH for UI indexes `0..ledIndex`, LOW above). Drain stays monotonic. The loop repaints that pattern, the completion cue, and cancel-recovery all-on from a shadow with one `writeGPIOAB` every pass, so a failed per-pin read-modify-write cannot leave the panel dark. Blocking error flashes (`LEDErrorCode`) still take over after `stopEverything()` clears flush ownership.
+
+A failed MCP23017 transaction is not a button press. Expander samples count as released unless the GPIOAB read completes. Flush cancel needs two consecutive loop samples that read pressed (`noteFlushCancelSample()`), so one failed or released sample clears the streak and cannot call `acceptFlushCancel()`. Silk 2.0 flush is GPIO2, not the expander; only the MCP-backed buttons use the failed-read rule. This path does not look at the BLE connection.
+
+BLE connect, disconnect, and `TRUST_CANCEL` do not read the MCP, cancel the flush, or call `stopEverything()`. They only set `pendingIdleLedClear`. `loop()` applies that clear when the flush does not own the panel. Re-advertising after disconnect does not `delay(500)` while a flush owns the panel.
 
 ## Hardware DEV mode toggle via dual-button hold
 
-Holding both control panel buttons for 10 seconds while **DEV mode is off** enables persisted DEV mode via `setDevModeEnabled(true)`. A short simultaneous dual press behaves differently depending on whether the device is idle.
+Holding both control panel buttons for 10 seconds while **DEV mode is off** enables persisted DEV mode via `setDevModeEnabled(true)`. A short simultaneous dual press shows the battery unless a flush is running, in which case it cancels the flush.
 
-When **DEV mode is on**, the same dual-button hold gesture does **not** turn DEV mode off at 10 seconds. Instead, at 10 seconds the device gives warning feedback (double beep + brief LED flash). If both buttons remain held for **20 seconds total** from the idle battery path, the device performs a **factory firmware rollback** (same outcome as BLE `OTA_ROLLBACK_FACTORY`). Turn DEV mode off via BLE `SET_DEV_MODE:0` or the app.
+When **DEV mode is on**, the same dual-button hold gesture does **not** turn DEV mode off at 10 seconds. Instead, at 10 seconds the device gives warning feedback (double beep + brief LED flash). If both buttons remain held for **20 seconds total** from a battery-read dual press, the device performs a **factory firmware rollback** (same outcome as BLE `OTA_ROLLBACK_FACTORY`). Turn DEV mode off via BLE `SET_DEV_MODE:0` or the app.
 
 **Behavior**:
 
-- **Idle** (`isDeviceIdleForDualButton()`): short dual press stops any stray state via `stopEverything()`, shows battery level on the LEDs, and starts the dual-button hold timer. LEDs auto-clear a few seconds after release.
-- **Not idle** (flushing, homing, manual feed, mechanism/fan motion): short dual press does **not** show battery. If flushing, runs flush cancel recovery via `acceptFlushCancel()`. Otherwise calls `stopEverything()` as a hard stop.
-- **DEV off**, 10-second continuous dual hold: enable DEV mode (persisted in NVS); only from the idle battery path (`dualButtonHoldActive`); blocked while an OTA window is active.
+- **Not flushing**: short dual press shows battery level on the LEDs and starts the dual-button hold timer. It does not call `stopEverything()`. Homing and jam reverse keep running. An in-progress manual feed is stopped first, including the sealer fan, so the heater load test is not stacked on the auger and releasing the buttons cannot leave M2 running. LEDs auto-clear a few seconds after release.
+- **Flushing**: short dual press runs flush cancel recovery via `acceptFlushCancel()`, not `stopEverything()`.
+- **DEV off**, 10-second continuous dual hold: enable DEV mode (persisted in NVS); from the battery-read path (`dualButtonHoldActive`); blocked while an OTA window is active or a flush is running.
 - **DEV on**, 10-second hold: warning only (no DEV toggle off).
-- **DEV on**, 20-second continuous dual hold: factory partition rollback and reboot; same idle/OTA guards as the DEV-on path above.
+- **DEV on**, 20-second continuous dual hold: factory partition rollback and reboot; same battery-read and OTA guards as the DEV-on path above.
 - OTA firmware updates are app-only: send `ENABLE_OTA` over BLE; there is no hardware path to OTA mode.
 
 **Rationale**:
 
 - OTA entry via a hidden button sequence is redundant now that the app handles firmware updates.
-- A hardware DEV mode toggle remains useful for field debugging (BLE stays on, inactivity sleep disabled) without requiring the app.
-- Factory rollback via hardware is deliberately hard to trigger (DEV on + 20 s hold while idle) to avoid accidental customer rollbacks.
-- Battery display is only meaningful when idle; during active operations dual press should cancel or stop, not show battery level.
+- A hardware DEV mode toggle remains useful for field debugging (inactivity deep sleep disabled) without requiring the app.
+- Factory rollback via hardware is deliberately hard to trigger (DEV on + 20 s hold on a battery-read dual press, and not during a flush) to avoid accidental customer rollbacks.
+- A battery-read dual press must not call `stopEverything()`. That call cleared `motorHomingActive` without the mechanism being open, and the next flush hold was then allowed to start. During a flush, dual press still cancels the flush.
 - Dual-button flush cancel predates single-button cancel and must work on first simultaneous press without the `flushCancelArmed` release-then-press debounce.
 
 ## BLE payload chunking in the Python client
@@ -492,13 +524,14 @@ Board-to-board VMON readings at the same pack voltage vary, largely because of Z
 **Stability gate**:
 
 - Keep a 6-sample window of idle means.
-- `candidate = mean(window)`; require a full window (`n == 6`) and `stdev <= LEARN_STDEV_MAX_MV` (1.0 mV).
+- Compare `mean(window)` to the stored anchor; require a full window (`n == 6`) and `stdev <= LEARN_STDEV_MAX_MV` (1.0 mV).
 - **Require `isCharging`**: raise only while charging is latched. When float clears charging (rise/slope ≤ 0), learn stops; `vFullMv` should already have tracked up during the charge window.
 
 **Ratchet**:
 
-- Raise only when `isCharging` and `candidate − vFullMv > LEARN_MIN_DELTA_MV` (0.1 mV) so float/display-noise micro-raises do not persist or spam logs.
-- Step = `min(delta, FULL_SLOW_STEP_MV)` (3 mV) at all times — no fast early-life step.
+- Raise only when `isCharging` and `mean − vFullMv > LEARN_MIN_DELTA_MV` (0.1 mV). The comparison uses the plain mean. `vFullMv` already includes the store pad, so a later mean must clear that padded anchor.
+- When that gate passes, set `vFullMv` to `mean + LEARN_ANCHOR_PAD_MV` (1.5 mV) in one step. The pad is applied only on store, not added again on the next comparison. The 6-sample stdev check is the stability gate, so there is no per-update millivolt cap.
+- An anchor already saved without the pad is left as-is until the next accepted raise. It does not get 1.5 mV added on boot.
 - Floor at `VFULL_MV_MIN` (1500) only — **no soft upper clamp**; persist learned state; emit `[batt_full_learn] ...` on USB Serial + BLE serial (`SerialBLE_println`) and append the same line to `GET_LOGS`.
 - Never auto-lower for normal noise. If learned `vFullMv` overshoots in the field, reset via BLE `RESET_BATTERY_CAL` (dev mode).
 
@@ -526,7 +559,7 @@ Board-to-board VMON readings at the same pack voltage vary, largely because of Z
 - **Slow-only step**: a former 25 mV "fast" window (first N flushes) raced the anchor on boot; always use 3 mV so calibration crawls during a real charge session.
 - **Charge gate**: learn follows the pack up while `isCharging` is true; after clear (flat/falling), no further raises — accepted tradeoff vs learning at pure float without a charger-detect GPIO.
 - **Monotonic learn**: discharge, load sag, and brief ADC glitches must not pull the full point down.
-- **Mean over max**: with ~0.3–0.5 mV sample noise, `max(window)` is always an outlier above the mean, so a `(max − mean) ≤ stdev` gate systematically rejects stable windows. Using `mean` plus an absolute `stdev ≤ 1.0 mV` ceiling accepts tight plateaus and dilutes single-sample spikes (~1/6).
-- **Minimum raise delta**: require `delta > 0.1 mV` before EEPROM write / `[batt_full_learn]` log so sub-LSB float wobble (e.g. 1799.93 vs 1799.9) cannot spam no-op "updates".
+- **Mean over max**: with ~0.5–0.6 mV sample noise on a flat pack (about 1.8 mV peak to peak, window max about 0.6–1.1 mV above the mean), `max(window)` is the noisy high of that window. The comparison stays on the mean. Storing `mean + 1.5 mV` puts the anchor above that noise, so a later single sample usually stays under `vFullMv` and the corrected idle voltage stays at or under 12.6 V instead of tripping the 79% / still-calibrating cap. The next plain mean has to rise by about 1.6 mV before another raise is accepted, which this noise does not do.
+- **Minimum raise delta**: require `mean − vFullMv > 0.1 mV` before EEPROM write / `[batt_full_learn]` log. The 1.5 mV pad is not part of this comparison.
 - **Seed/max as BLE params**: service can tune initial optimism and hard ceiling without a rebuild; learned peak stays independent of material CSV so bag changes do not wipe board calibration.
 - **mV learn + volt offset**: learn the divider error in VMON mV; correct displayed/assess volts with an additive offset so learned full ↔ 12.6 V without rewriting material `battMvCalC` or stretching sag.

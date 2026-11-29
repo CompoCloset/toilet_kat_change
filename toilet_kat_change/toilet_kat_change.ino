@@ -3,10 +3,10 @@
 #include <BLEUtils.h>
 #include <Wire.h>
 #include <Adafruit_MCP23X17.h>
-#include <DualMAX14870MotorShield.h> // Include the motor driver library
+#include "v6_motor_driver.h"
 #include <PID_v1_bc.h>               // Heater temperature PID
 #include <EEPROM.h>     // Include EEPROM library for parameter persistence
-#include <esp_ota_ops.h>  // Include OTA operations for updates
+#include <esp_ota_ops.h>  // Include OTA operations foFr updates
 #include <esp_image_format.h>
 #include <nvs_flash.h>   // Include NVS for rollback state storage
 #include <nvs.h>
@@ -26,6 +26,7 @@
 #include <math.h>
 #include "ota_diag_types.h"
 #include "battery_ntc_table.h"
+#include "hw_board_version.h"
 #define LED_PHASE_COUNT 5
 
 // Error log (SPIFFS, bounded, BLE-retrievable)
@@ -51,15 +52,13 @@
 
 
 // Pin and component definitions
-const int heaterPin = 17;        // GPIO17 (HEATER)
-
 const int buzzerPin = 38;        // GPIO38 (BUZ)
 const int microswitchClosePin = 16;   // GPIO16
 const int microswitchOpenPin = 15;    // GPIO15
 const int controlPanelWake = 2;       // GPIO2 - wake/button1 (direct to main board)
 
 // Motor current monitoring
-const int m1CurrentPin = 8;     // GPIO8 (M1_A) - Current sense output
+const int mechanismMotorCurrentPin = 8;     // GPIO8 (mechanism motor current) - Current sense output
 
 // Heater current monitoring
 const int heaterCurrentPin = 12; // GPIO12 (HS_OUT) - Heater current sense output from INA169
@@ -446,7 +445,7 @@ void showBatteryLevelFeedback(int chargeLevel, bool enterDisplayMode);
 void logPowerTestEvent(const char* phase, const char* msg, bool includeContext = false, bool persist = true);
 void logFlushAbortedBatteryAdc(const char* tag);
 void latchLowBatteryStop(const char* reason);
-bool isM1MotorActive();
+bool isMechanismMotorActive();
 bool shouldSkipBootHeaterTest(const char** skipReason);
 void initBrownoutStreak();
 void clearBrownoutStreakOnSuccessfulBoot();
@@ -461,14 +460,17 @@ void tryStartDeferredHomingIfReady();
 const char* motorHomingPhaseName(uint8_t phase);
 void resetMotorHomingRetryState(const char* reason);
 bool canStartDeferredHomingRetry();
-void recordMotorHomingFailure(uint8_t phase, unsigned long elapsedMs, int openSw, int closeSw, int m1Nfault);
+void recordMotorHomingFailure(uint8_t phase, unsigned long elapsedMs, int openSw, int closeSw, int mechanismMotorNfault);
 void abortMotorHomingOnTimeout(uint8_t phase);
-void startM1JamReverse(int lastSpeed);
-void updateM1JamReverse();
-void clearM1JamReverseState();
-bool isM1OpenStallDetected(unsigned long motionStartMs);
+void startMechanismMotorJamReverse(int lastSpeed);
+void updateMechanismMotorJamReverse();
+void clearMechanismMotorJamReverseState();
+void startCase5JamReopen();
+void updateCase5JamReopen();
+void clearCase5JamReopenState();
+bool isMechanismMotorOpenStallDetected(unsigned long motionStartMs);
 float readTemperature();
-float readM1Current();
+float readMechanismMotorCurrent();
 float readHeaterCurrent();
 void maintainEEPROMErrorIndicator();
 void startEEPROMWakeAlert();
@@ -535,7 +537,7 @@ bool saveDevModeSetting(bool enabled);
 bool setDevModeEnabled(bool enabled);
 String buildDevModeStatusMessage();
 void logMotorFaultDebug(const char* context);
-void pollM1FaultLogOnly();
+void pollMechanismMotorFaultLogOnly();
 float readMainThermistorResistanceOhms();
 bool isHardwareLikelyDisconnectedForUserAction();
 void playHardwareNotConnectedAlert();
@@ -576,11 +578,15 @@ void serviceFanDutySchedule();
 void beginFanDutyAfterFlush();
 void noteFlushEndedForFanDuty(bool completed);
 bool fanDutyTimerWakeContinueSleep();
+void lightSleepUntilButton();
 void enableDeepSleepWakeSources();
 void initHeaterPidController();
 void initCorePlatformServices();
 void LEDErrorCode(int errorCode);
 void displayErrorCodeLeds(int errorCode);
+void snapshotErrorCodeForDeepSleep();
+void clearSleptErrorRtc();
+int restoreSleptErrorIfUnset();
 bool isBlockingFlushError(int code);
 void finalizeHeaterMaxWallAdvisory();
 void stopEverything();
@@ -630,17 +636,19 @@ const unsigned long HEATER_CONTROL_LOG_INTERVAL_MS = 1000;  // 1s heater debug l
 unsigned long lastCoolingTempLogMillis = 0;  // Last millis() when cooling temp was sent to BLE
 const unsigned long COOLING_TEMP_LOG_INTERVAL_MS = 1000;  // 1s cooling temperature log cadence
 const unsigned long BLE_STATUS_LOG_INTERVAL_MS = 2000;  // 2s status log cadence to avoid BLE spam
-const unsigned long M1_CURRENT_LOG_INTERVAL_MS = 3000;  // 3s max-current log window
-unsigned long m1CurrentLogWindowStartMillis = 0;
-float m1CurrentMaxInWindow = 0.0;
-const float M1_STALL_CURRENT_A = 0.5f;
-const unsigned long M1_JAM_REVERSE_MS = 2000;
-const unsigned long M1_OPEN_STALL_INRUSH_MS = 300;
-const unsigned long M1_OPEN_STALL_DEBOUNCE_MS = 150;
-bool m1JamReverseActive = false;
-unsigned long m1JamReverseStartMs = 0;
-int m1JamReverseSpeed = 0;
-unsigned long m1OpenStallHighSinceMs = 0;
+const unsigned long MECHANISM_MOTOR_CURRENT_LOG_INTERVAL_MS = 3000;  // 3s max-current log window
+unsigned long mechanismMotorCurrentLogWindowStartMillis = 0;
+float mechanismMotorCurrentMaxInWindow = 0.0;
+const float MECHANISM_MOTOR_STALL_CURRENT_A = 0.5f;
+const unsigned long MECHANISM_MOTOR_JAM_REVERSE_MS = 2000;
+const unsigned long MECHANISM_MOTOR_OPEN_STALL_INRUSH_MS = 300;
+const unsigned long MECHANISM_MOTOR_OPEN_STALL_DEBOUNCE_MS = 150;
+bool mechanismMotorJamReverseActive = false;
+unsigned long mechanismMotorJamReverseStartMs = 0;
+int mechanismMotorJamReverseSpeed = 0;
+bool case5JamReopenActive = false;
+unsigned long case5JamReopenStartMs = 0;
+unsigned long mechanismMotorOpenStallHighSinceMs = 0;
 bool heaterOutputOn = false;  // Physical heater output state (independent from heater phase state)
 unsigned long maxHeaterWallTimeMs = 0;  // Computed once at flush start (case 0) and reused for that cycle
 
@@ -740,23 +748,23 @@ bool heaterMaxWallAtFlushStart = false;
 bool heaterMaxWallThisFlush = false;
 bool cancelRecoveryHomingPending = false;
 bool flushCancelRecoveryActive = false;
-bool case5FeedExecuted = false; // Flag to prevent multiple M2 activations in case 5
-bool case1FeedStarted = false; // Flag to track if M2 has started in case 1
+bool case5FeedExecuted = false; // Flag to prevent multiple feed motor activations in case 5
+bool case1FeedStarted = false; // Flag to track if the feed motor has started in case 1
 bool case6CutMotorRun = false;  // Flag: cut motor run after H (in cut mode); then heat continues for CUT_MODE_HEAT_TIME
 bool case6CutMotorRunning = false;
 unsigned long case6CutMotorStartMillis = 0;
 bool case6PrecoolCutRunning = false;
 unsigned long case6PrecoolCutStartMillis = 0;
-bool button2FeedStarted = false; // Flag to track if M2 has started when button 2 is pressed
+bool button2FeedStarted = false; // Flag to track if the feed motor has started when button 2 is pressed
 unsigned long button2FanStartTime = 0; // Timestamp when fan starts for button 2
 bool case10FanStarted = false; // Flag to track if fan has started in case 10
 bool case10BackupStarted = false; // Flag to track if backup has started in case 10
 unsigned long case10BackupStartTime = 0; // Track when backup starts in case 10
 bool openSwitchLatched = false; // Open microswitch seen; continue post-open steps even if switch bounces
-unsigned long m1CloseStartTime = 0; // Track when M1 starts closing
-unsigned long m3ReverseStartTime = 0; // Track when M3 reverse starts
-bool m3ReverseActive = false; // Track if M3 reverse is running
-bool m3ReverseCompleted = false; // Track if M3 reverse has completed its cycle
+unsigned long mechanismMotorCloseStartTime = 0; // Track when the mechanism motor starts closing
+unsigned long vacuumFanReverseStartTime = 0; // Track when vacuum fan reverse starts
+bool vacuumFanReverseActive = false; // Track if vacuum fan reverse is running
+bool vacuumFanReverseCompleted = false; // Track if vacuum fan reverse has completed its cycle
 
 // Cut bag functionality
 bool cutBag = false;
@@ -879,27 +887,27 @@ bool usbTestButton2 = false;
 bool usbTempOverride = false;
 float usbTempC = 0.0f;
 bool usbThermOpen = false;
-// M1/M2 fault handling controls.
-bool ignoreM12Faults = false;
-bool hasIgnoredM12Fault = false;
-unsigned long ignoredM12FaultCount = 0;
-unsigned long lastIgnoredM12FaultMillis = 0;
-unsigned long lastIgnoredM12FaultLogMillis = 0;
-unsigned long suppressedIgnoredM12FaultLogs = 0;
-const unsigned long M12_FAULT_LOG_THROTTLE_MS = 5000;
-const bool latchM12FaultAfterRecoveryFailure = true;
-const uint8_t M12_FAULT_RECOVERY_MAX_ATTEMPTS = 3;
-const unsigned long M12_FAULT_RECOVERY_DISABLE_MS = 25;
-const unsigned long M12_FAULT_RECOVERY_SETTLE_MS = 60;
-const unsigned long M12_FAULT_RECOVERY_COOLDOWN_MS = 2000;
-unsigned long lastM12RecoveryCycleMillis = 0;
-unsigned long m12RecoverySuccessCount = 0;
-unsigned long m12RecoveryFailureCount = 0;
-unsigned long suppressedM12RecoveryCycles = 0;
+// Mechanism and feed motor fault handling controls.
+bool ignoreMechanismAndFeedFaults = false;
+bool hasIgnoredMechanismAndFeedFault = false;
+unsigned long ignoredMechanismAndFeedFaultCount = 0;
+unsigned long lastIgnoredMechanismAndFeedFaultMillis = 0;
+unsigned long lastIgnoredMechanismAndFeedFaultLogMillis = 0;
+unsigned long suppressedIgnoredMechanismAndFeedFaultLogs = 0;
+const unsigned long MECHANISM_AND_FEED_FAULT_LOG_THROTTLE_MS = 5000;
+const bool latchMechanismAndFeedFaultAfterRecoveryFailure = true;
+const uint8_t MECHANISM_AND_FEED_FAULT_RECOVERY_MAX_ATTEMPTS = 3;
+const unsigned long MECHANISM_AND_FEED_FAULT_RECOVERY_DISABLE_MS = 25;
+const unsigned long MECHANISM_AND_FEED_FAULT_RECOVERY_SETTLE_MS = 60;
+const unsigned long MECHANISM_AND_FEED_FAULT_RECOVERY_COOLDOWN_MS = 2000;
+unsigned long lastMechanismAndFeedRecoveryCycleMillis = 0;
+unsigned long mechanismAndFeedRecoverySuccessCount = 0;
+unsigned long mechanismAndFeedRecoveryFailureCount = 0;
+unsigned long suppressedMechanismAndFeedRecoveryCycles = 0;
 
-const unsigned long M1_FAULT_POLL_INTERVAL_MS = 250;
-const uint8_t M1_FAULT_DEBOUNCE_SAMPLES = 3;
-const unsigned long M1_FAULT_HELD_LOG_MS = 5000;
+const unsigned long MECHANISM_MOTOR_FAULT_POLL_INTERVAL_MS = 250;
+const uint8_t MECHANISM_MOTOR_FAULT_DEBOUNCE_SAMPLES = 3;
+const unsigned long MECHANISM_MOTOR_FAULT_HELD_LOG_MS = 5000;
 
 unsigned long lastActivityMillis = 0;
 bool bleEnabled = true;
@@ -1046,7 +1054,9 @@ const char* activeErrorCodeName(int errorCode) {
     default: return "unknown";
   }
 }
-const int HEATER_CURRENT_ADC_THRESHOLD = 200;
+// Version 1: 200 counts on the INA169 (~2 V/A) is about 80 mA.
+// Version 2: MP5061 IMON with 10k to ground is 100 mV/A, so 40 counts is about 0.3 A.
+// The same 200-count test would demand about 1.6 A and fail a normal heater.
 const unsigned long TASK_WDT_TIMEOUT_MS = 5000UL;
 const uint8_t TASK_WDT_INIT_MAX_ATTEMPTS = 3;
 const unsigned long TASK_WDT_INIT_RETRY_DELAY_MS = 50UL;
@@ -1074,15 +1084,22 @@ struct CrashPendingRtc {
 };
 
 const uint32_t BROWNOUT_RTC_MAGIC = 0x424F0054UL;
+const uint32_t SLEPT_ERROR_RTC_MAGIC = 0x45525231UL;
 
 struct BrownoutRtc {
   uint32_t magic;
   uint8_t streak;
 };
 
+struct SleptErrorRtc {
+  uint32_t magic;
+  int32_t code;
+};
+
 RTC_NOINIT_ATTR static HeaterSessionRtc heaterRtc;
 RTC_NOINIT_ATTR static CrashPendingRtc crashRtc;
 RTC_NOINIT_ATTR static BrownoutRtc brownoutRtc;
+RTC_NOINIT_ATTR static SleptErrorRtc sleptErrorRtc;
 static const char* g_bootPhase = "start";
 static unsigned long g_bootTimingLastMs = 0;
 static size_t g_coredumpSize = 0;
@@ -1152,27 +1169,20 @@ const char* HARDWARE_COMPONENT_NAMES[HW_COMPONENT_COUNT] = {
   "SOFTWARE_VERSION_NUMBER"
 };
 
-// Motor Driver Definitions
-const uint8_t M1DIR_PIN = 1;     // GPIO1 (M1DIR)
-const uint8_t M1PWM_PIN = 42;    // GPIO42 (M1PWM)
-const uint8_t M1NEN_PIN = 48;    // GPIO48 (M1NEN)
-const uint8_t M1NFAULT_PIN = 40; // GPIO40 (M1NFAULT)
+// Pin maps live in hw_board_version.h. mainBoardPins() selects one from the eFuse.
+const MainBoardPins* boardPins = &kMainBoardPinsV1;
+BoardMotors motors;
 
-const uint8_t M2DIR_PIN = 3;     // GPIO3 (M2DIR)
-const uint8_t M2PWM_PIN = 13;    // GPIO13 (M2PWM)
-const uint8_t M2NEN_PIN = 9;     // GPIO9 (M2NEN)
-const uint8_t M2NFAULT_PIN = 11; // GPIO11 (M2NFAULT)
-
-// PWM fan (replaces M3 sealer motor)
-const int sealerFanPWM = 47;       // PWM input, 25 kHz
-const int sealerFanPwr = 4;        // Power enable (transistor)
-const int sealerFanReverse = 21;   // HIGH = reverse
+// PWM vacuum fan. Pins are boardPins->fanPwm, fanDir, and gpio4.
 const int auxFanPin = 18;          // Auxiliary fan, active HIGH
 const int FAN_PWM_FREQ = 25000;
 const int FAN_PWM_RESOLUTION = 8;
 
 // Heater PWM (restored PID output path)
-const int HEATER_PWM_FREQ = 200;
+// MP5061 restarts its turn-on ramp whenever EN goes low. 0.5 Hz gives a 2 s
+// period so a partial duty stays high long enough for that ramp to finish.
+// The LEDC hardware cannot run this slowly, so GPIO17 is switched in software.
+const unsigned long HEATER_PWM_PERIOD_MS = 2000;
 const int HEATER_PWM_RESOLUTION = 8;
 const int HEATER_PWM_MAX = 255;
 const int HEATER_TEST_START_DUTY = 64;
@@ -1180,6 +1190,8 @@ const unsigned long BATTERY_ASSESS_CACHE_MS = 120000UL;
 const uint8_t RUNTIME_SAG_STRIKES = 2;
 const uint8_t BROWNOUT_STREAK_LIMIT = 2;
 bool heaterPwmAttached = false;
+int heaterPwmDuty = 0;
+unsigned long heaterPwmCycleStartMs = 0;
 
 struct BatteryAssessStep {
   int duty;
@@ -1211,10 +1223,6 @@ static unsigned long runtimeSagLastStrikeMs = 0;
 static bool batteryAdcReadFailed = false;
 static char batteryAdcFailStage[32] = "";
 static unsigned long lastBatteryAdcFailLogMs = 0;
-
-// Motor shield instance - M1&M2 speed control only. Enable/fault pins are
-// handled separately because this hardware has one MAX14870 per motor.
-DualMAX14870MotorShield motors(M1DIR_PIN, M1PWM_PIN, M2DIR_PIN, M2PWM_PIN, M2NEN_PIN, M2NFAULT_PIN);
 
 // Heater PID (Kp=65, Ki=0.005, Kd=5.0, sample=250ms)
 double heaterSetpoint = 140.0;
@@ -2240,6 +2248,8 @@ static void setTestModeEnabled(bool enabled) {
   }
 }
 
+static bool fillErrorLogToSize(size_t targetBytes);
+
 static bool usbTestModeOrReject() {
   if (testModeEnabled) {
     return true;
@@ -2314,6 +2324,22 @@ static void handleUsbTestLine(char* line) {
     }
     ERROR_CODE = 0;
     Serial.println("CLEAR_FAULT");
+    return;
+  }
+  if (strncmp(line, "LOG_FILL:", 9) == 0) {
+    if (!usbTestModeOrReject()) {
+      return;
+    }
+    char* end = nullptr;
+    unsigned long target = strtoul(line + 9, &end, 10);
+    if (end == line + 9 || (end && *end != '\0') || target == 0) {
+      Serial.println("USB_CMD_ERR:BAD_LOG_FILL");
+      return;
+    }
+    if (!fillErrorLogToSize((size_t)target)) {
+      Serial.println("LOG_FILL_ERR");
+      return;
+    }
     return;
   }
   if (strncmp(line, "BUTTON:", 7) == 0) {
@@ -3026,12 +3052,12 @@ bool clearCoredumpImage() {
 static String getCurrentContextString() {
   float bat = readBatteryVoltageQuiet();
   float temp = readTemperature();
-  float m1A = readM1Current();
+  float mechanismMotorA = readMechanismMotorCurrent();
   float heaterA = readHeaterCurrentQuiet();
   const char* fanStr = (lastFanState > 0) ? "forward" : (lastFanState < 0) ? "reverse" : "off";
   char buf[128];
-  snprintf(buf, sizeof(buf), ",step=%d,cut=%d,feed=%d,bat=%.1f,temp=%.1f,m1A=%.2f,heaterA=%.2f,fan=%s",
-           flushStep, cutBag ? 1 : 0, continueFeeder ? 1 : 0, bat, temp, m1A, heaterA, fanStr);
+  snprintf(buf, sizeof(buf), ",step=%d,cut=%d,feed=%d,bat=%.1f,temp=%.1f,mechanismMotorA=%.2f,heaterA=%.2f,fan=%s",
+           flushStep, cutBag ? 1 : 0, continueFeeder ? 1 : 0, bat, temp, mechanismMotorA, heaterA, fanStr);
   return String(buf);
 }
 
@@ -3074,21 +3100,75 @@ void logError(const char* type, int code, const char* msg, bool includeContext) 
   }
 }
 
+static bool fillErrorLogToSize(size_t targetBytes) {
+  if (!errorLogInitialized) {
+    return false;
+  }
+  const size_t cap = (size_t)MAX_LOG_SIZE - 2048;
+  if (targetBytes > cap) {
+    targetBytes = cap;
+  }
+  File f = SPIFFS.open(LOG_FILE, FILE_APPEND);
+  if (!f) {
+    return false;
+  }
+  size_t sz = f.size();
+  uint32_t seq = 0;
+  while (sz < targetBytes) {
+    char line[160];
+    int n = snprintf(line, sizeof(line),
+                     "log_fill,%llu,0,seq=%lu,pad=BLE_EXPORT_LARGE_FILE\n",
+                     (unsigned long long)logTimestampMs(),
+                     (unsigned long)seq++);
+    if (n <= 0) {
+      break;
+    }
+    size_t wrote = (size_t)f.write((const uint8_t*)line, (size_t)n);
+    if (wrote == 0) {
+      break;
+    }
+    sz += wrote;
+    esp_task_wdt_reset();
+    if ((seq & 15u) == 0) {
+      delay(1);
+    }
+  }
+  f.flush();
+  sz = f.size();
+  f.close();
+  Serial.printf("LOG_FILL:%u\n", (unsigned)sz);
+  return true;
+}
+
 String readLogChunk(size_t offset) {
   if (!errorLogInitialized) return "LOGS_ERR:NOT_MOUNTED";
   File f = SPIFFS.open(LOG_FILE, "r");
   if (!f) return "LOGS_END";
   size_t total = f.size();
   if (offset >= total) { f.close(); return "LOGS_END"; }
-  f.seek(offset, SeekSet);
+  if (!f.seek(offset, SeekSet)) {
+    f.close();
+    return "LOGS_ERR:SEEK";
+  }
   size_t toRead = (total - offset > LOG_CHUNK_SIZE) ? LOG_CHUNK_SIZE : (size_t)(total - offset);
-  uint8_t buf[LOG_CHUNK_SIZE + 1];
+  uint8_t buf[LOG_CHUNK_SIZE];
   size_t n = f.read(buf, toRead);
   f.close();
   if (n == 0) return "LOGS_END";
-  buf[n] = '\0';
-  String chunk = String((char*)buf);
-  return String("LOGS:") + String((unsigned int)offset) + ":" + String((unsigned int)n) + ":" + chunk;
+  char header[32];
+  int headerLen = snprintf(header, sizeof(header), "LOGS:%u:%u:", (unsigned)offset, (unsigned)n);
+  if (headerLen <= 0 || headerLen >= (int)sizeof(header)) {
+    return "LOGS_ERR:FORMAT";
+  }
+  // Copy the file bytes as-is. A C-string constructor stops at an embedded 0x00
+  // and the length field no longer matches, so the app abandons the export.
+  String response;
+  response.reserve((unsigned)headerLen + n);
+  response.concat(header);
+  if (!response.concat((const char*)buf, n) || response.length() != (unsigned)headerLen + n) {
+    return "LOGS_ERR:TRUNCATED";
+  }
+  return response;
 }
 
 void logFlushEvent(const char* type, int code, const char* msg, bool includeContext) {
@@ -5036,19 +5116,20 @@ String handleHWCFGCommand(const String& cmd) {
 // Initialize hardware version (write once when device is first programmed)
 void initializeHardwareVersion() {
   EEPROM.begin(EEPROM_SIZE);
-  
-  // Check if hardware version already exists
+
   uint16_t magic;
   EEPROM.get(HW_VERSION_ADDR, magic);
-  
-  if (magic != HW_VERSION_MAGIC) {
-    // First time programming - write hardware version
-    Serial.println("Initializing hardware version for first time");
-    writeHardwareVersion(1, "ESP32 Toilet System v1.0");
-    SerialBLE_println("Hardware version initialized");
+  if (magic == HW_VERSION_MAGIC) {
+    EEPROM.end();
+    return;
   }
-  
+
   EEPROM.end();
+  const bool version2 = readMainBoardEfuseByte() == MAIN_BOARD_VERSION2_EFUSE;
+  const uint16_t version = version2 ? 2 : 1;
+  Serial.printf("Initializing hardware version from eFuse: %u\n", version);
+  writeHardwareVersion(version, version2 ? "version 2" : "version 1");
+  SerialBLE_println("Hardware version initialized");
 }
 
 // Read hardware version from EEPROM
@@ -5080,9 +5161,13 @@ void writeHardwareVersion(uint16_t version, const char* description) {
   EEPROM.begin(EEPROM_SIZE);
   
   uint16_t magic = HW_VERSION_MAGIC;
+  char desc[32] = {};
+  if (description != nullptr) {
+    strncpy(desc, description, sizeof(desc) - 1);
+  }
   EEPROM.put(HW_VERSION_ADDR, magic);
   EEPROM.put(HW_VERSION_ADDR + sizeof(magic), version);
-  EEPROM.put(HW_VERSION_ADDR + sizeof(magic) + sizeof(version), description);
+  EEPROM.put(HW_VERSION_ADDR + sizeof(magic) + sizeof(version), desc);
   
   EEPROM.commit();
   EEPROM.end();
@@ -5177,9 +5262,9 @@ bool prepareForOTA() {
   
   // Disable heater and motors
   heaterOff();
-  motors.setM1Speed(0);
-  motors.setM2Speed(0);
-  setFanSpeed(0);
+  motors.setMechanismMotorSpeed(0);
+  motors.setFeedMotorSpeed(0);
+  setVacuumFanSpeed(0);
   
   // Reset OTA state
   resetOTAState();
@@ -6411,32 +6496,54 @@ void handleOTAChunk(uint8_t* data, size_t length) {
   }
 }
 
+void serviceHeaterPwm() {
+  if (!heaterPwmAttached) {
+    return;
+  }
+  if (heaterPwmDuty <= 0) {
+    digitalWrite(boardPins->heater, LOW);
+    return;
+  }
+  if (heaterPwmDuty >= HEATER_PWM_MAX) {
+    digitalWrite(boardPins->heater, HIGH);
+    return;
+  }
+  unsigned long now = millis();
+  if (now - heaterPwmCycleStartMs >= HEATER_PWM_PERIOD_MS) {
+    heaterPwmCycleStartMs = now;
+  }
+  unsigned long onMs = (unsigned long)heaterPwmDuty * HEATER_PWM_PERIOD_MS / (unsigned long)HEATER_PWM_MAX;
+  digitalWrite(boardPins->heater, (now - heaterPwmCycleStartMs) < onMs ? HIGH : LOW);
+}
+
 void heaterEmergencyShutdown() {
   captureCrashPendingRtc();
   if (heaterOn || heaterOutputOn) {
     updateHeaterSessionRtc();
   }
-  if (heaterPwmAttached) {
-    ledcWrite(heaterPin, 0);
-  } else {
-    gpio_set_level((gpio_num_t)heaterPin, 0);
-  }
+  heaterPwmDuty = 0;
+  digitalWrite(boardPins->heater, LOW);
   heaterOutputOn = false;
   heaterOutputOnSinceMs = 0;
 }
 
 void initHeaterGpioSafe() {
-  pinMode(heaterPin, OUTPUT);
-  digitalWrite(heaterPin, LOW);
+  pinMode(boardPins->heater, OUTPUT);
+  digitalWrite(boardPins->heater, LOW);
   heaterOutputOn = false;
   heaterOutputOnSinceMs = 0;
 }
 
 void initHeaterPwm() {
   if (!heaterPwmAttached) {
-    ledcAttach(heaterPin, HEATER_PWM_FREQ, HEATER_PWM_RESOLUTION);
-    ledcWrite(heaterPin, 0);
+    pinMode(boardPins->heater, OUTPUT);
+    digitalWrite(boardPins->heater, LOW);
+    heaterPwmDuty = 0;
+    heaterPwmCycleStartMs = millis();
     heaterPwmAttached = true;
+    Serial.printf("HEATER PWM software GPIO%u 0.5 Hz period=%lu ms\n",
+                  boardPins->heater,
+                  HEATER_PWM_PERIOD_MS);
   }
 }
 
@@ -6448,7 +6555,11 @@ void applyHeaterPwmDuty(int duty) {
     duty = HEATER_PWM_MAX;
   }
   initHeaterPwm();
-  ledcWrite(heaterPin, duty);
+  if (duty != heaterPwmDuty) {
+    heaterPwmDuty = duty;
+    heaterPwmCycleStartMs = millis();
+  }
+  serviceHeaterPwm();
 
   unsigned long now = millis();
   bool nextOutputOn = duty > 0;
@@ -6475,42 +6586,35 @@ void configureMotorAndSensorPins() {
   pinMode(microswitchClosePin, INPUT_PULLUP);
   pinMode(microswitchOpenPin, INPUT_PULLUP);
   pinMode(controlPanelWake, INPUT_PULLUP);
-  pinMode(M1NFAULT_PIN, INPUT);
-  pinMode(M2NFAULT_PIN, INPUT);
-  pinMode(M1NEN_PIN, OUTPUT);
-  pinMode(M2NEN_PIN, OUTPUT);
-  pinMode(M1DIR_PIN, OUTPUT);
-  pinMode(M2DIR_PIN, OUTPUT);
-  pinMode(M1PWM_PIN, OUTPUT);
-  pinMode(M2PWM_PIN, OUTPUT);
-  pinMode(m1CurrentPin, INPUT);
+  configureMainBoardPins(*boardPins);
+  pinMode(mechanismMotorCurrentPin, INPUT);
   pinMode(heaterCurrentPin, INPUT);
   pinMode(batteryVoltagePin, INPUT);
   pinMode(batteryTempPin, INPUT);
-  digitalWrite(M1NEN_PIN, HIGH);  // MAX14870 nEN is active-low; start disabled.
-  digitalWrite(M2NEN_PIN, HIGH);
 }
 
-void enableM12Drivers() {
-  digitalWrite(M1NEN_PIN, LOW);
-  digitalWrite(M2NEN_PIN, LOW);
+void enableMechanismAndFeedDrivers() {
+  // Active-low nEN only. setMechanismMotorSpeed/setFeedMotorSpeed raise nEN again when that motor is stopped
+  // so a shared PWM line can keep the other motor running.
+  digitalWrite(boardPins->m1En, LOW);
+  digitalWrite(boardPins->m2En, LOW);
 }
 
-void disableM12Drivers() {
-  digitalWrite(M1NEN_PIN, HIGH);
-  digitalWrite(M2NEN_PIN, HIGH);
+void disableMechanismAndFeedDrivers() {
+  digitalWrite(boardPins->m1En, HIGH);
+  digitalWrite(boardPins->m2En, HIGH);
 }
 
-bool getM1Fault() {
-  return digitalRead(M1NFAULT_PIN) == LOW;
+bool getMechanismMotorFault() {
+  return digitalRead(boardPins->m1Fault) == LOW;
 }
 
-bool getM2Fault() {
-  return digitalRead(M2NFAULT_PIN) == LOW;
+bool getFeedMotorFault() {
+  return digitalRead(boardPins->m2Fault) == LOW;
 }
 
-bool getM12Fault() {
-  return getM1Fault() || getM2Fault();
+bool getMechanismAndFeedFault() {
+  return getMechanismMotorFault() || getFeedMotorFault();
 }
 
 void clearHeaterRtcSession() {
@@ -6526,6 +6630,28 @@ void clearHeaterRtcSession() {
 
 void clearHeaterRtcOnFlag() {
   heaterRtc.heaterWasOn = 0;
+}
+
+void clearSleptErrorRtc() {
+  sleptErrorRtc.magic = 0;
+  sleptErrorRtc.code = 0;
+}
+
+void snapshotErrorCodeForDeepSleep() {
+  sleptErrorRtc.magic = SLEPT_ERROR_RTC_MAGIC;
+  sleptErrorRtc.code = ERROR_CODE;
+}
+
+int restoreSleptErrorIfUnset() {
+  if (ERROR_CODE != 0) {
+    return 0;
+  }
+  if (sleptErrorRtc.magic != SLEPT_ERROR_RTC_MAGIC || sleptErrorRtc.code == 0) {
+    return 0;
+  }
+  ERROR_CODE = sleptErrorRtc.code;
+  logError("boot", ERROR_CODE, "error_latched_across_sleep", true);
+  return ERROR_CODE;
 }
 
 int readHeaterCurrentAdc() {
@@ -6957,7 +7083,7 @@ void checkHeaterBootSafety() {
 
   if (resetReason == ESP_RST_BROWNOUT) {
     float postBat = readBatteryVoltageQuiet();
-    if (adc > HEATER_CURRENT_ADC_THRESHOLD) {
+    if (adc > boardPins->heaterDetectAdc) {
       Serial.printf("Heater boot safety: brownout with heater current (adc=%d)\n", adc);
       latchHeaterFailsafeError("heater_current_with_gpio_off");
       return;
@@ -6968,11 +7094,11 @@ void checkHeaterBootSafety() {
     }
   }
 
-  if (abnormalReset && (priorHeaterWasOn || adc > HEATER_CURRENT_ADC_THRESHOLD)) {
+  if (abnormalReset && (priorHeaterWasOn || adc > boardPins->heaterDetectAdc)) {
     Serial.printf("Heater boot safety: abnormal reset (reason=%d, priorHeaterOn=%u, adc=%d)\n",
                   (int)resetReason, priorHeaterWasOn, adc);
     latchHeaterFailsafeError("heater_anomaly_after_reset");
-  } else if (adc > HEATER_CURRENT_ADC_THRESHOLD) {
+  } else if (adc > boardPins->heaterDetectAdc) {
     Serial.printf("Heater boot safety: current with GPIO off (adc=%d)\n", adc);
     latchHeaterFailsafeError("heater_current_with_gpio_off");
   }
@@ -7018,7 +7144,7 @@ void checkHeaterRuntimeSafety() {
   }
 
   if (heaterOn || heaterOutputOn) {
-    if (!isM1MotorActive()) {
+    if (!isMechanismMotorActive()) {
       float v = readBatteryVoltageQuiet();
       if (checkRuntimeSagDebounced(v, "runtime_sag_backup")) {
         return;
@@ -7029,7 +7155,7 @@ void checkHeaterRuntimeSafety() {
   if (!heaterOutputOn) {
     if (now - heaterRuntimeMismatchLastCheckMs >= 500UL) {
       heaterRuntimeMismatchLastCheckMs = now;
-      if (readHeaterCurrentAdc() > HEATER_CURRENT_ADC_THRESHOLD) {
+      if (readHeaterCurrentAdc() > boardPins->heaterDetectAdc) {
         heaterRuntimeMismatchStrikes++;
       } else {
         heaterRuntimeMismatchStrikes = 0;
@@ -7130,9 +7256,9 @@ void initCorePlatformServices() {
     reclaimNvsSpaceForParamEeprom();
   }
   logBootTiming("hwcfg_done");
-  if (ignoreM12Faults) {
-    Serial.println("WARNING: M1/M2 motor faults are LOG-ONLY (ignoreM12Faults=true)");
-    SerialBLE_println("WARNING: M1/M2 motor faults are LOG-ONLY");
+  if (ignoreMechanismAndFeedFaults) {
+    Serial.println("WARNING: Mechanism and feed motor faults are LOG-ONLY (ignoreMechanismAndFeedFaults=true)");
+    SerialBLE_println("WARNING: Mechanism and feed motor faults are LOG-ONLY");
   }
 }
 
@@ -7142,6 +7268,7 @@ void testHeaterCurrent(bool lowBatteryAsError) {
   char msg[128];
   if (!lowBatteryAsError && isHardwareLikelyDisconnectedForUserAction()) {
     snprintf(msg, sizeof(msg), "HEATER_TEST_SKIPPED:hw_disconnected");
+    Serial.println(msg);
     logPowerTestEvent(tag, msg, true);
     return;
   }
@@ -7158,6 +7285,7 @@ void testHeaterCurrent(bool lowBatteryAsError) {
       } else {
         snprintf(msg, sizeof(msg), "HEATER_TEST_SKIPPED:assess_fail vIdle=%.2f vLoadWorst=%.2f",
                  batteryAssessment.vIdle, batteryAssessment.vLoadWorst);
+        Serial.println(msg);
         logPowerTestEvent(tag, msg, true);
       }
       return;
@@ -7168,6 +7296,16 @@ void testHeaterCurrent(bool lowBatteryAsError) {
   const int rampDuties[] = {HEATER_TEST_START_DUTY, 128, maxRampDuty};
   const int rampCount = 3;
   bool currentDetected = false;
+  int lastAdc = -1;
+  int lastDuty = 0;
+  Serial.printf(
+      "HEATER_TEST begin %s heaterGPIO=%u senseGPIO=%d threshold=%d capDuty=%d FLTB=%s\n",
+      boardPins->versionName,
+      boardPins->heater,
+      heaterCurrentPin,
+      boardPins->heaterDetectAdc,
+      maxRampDuty,
+      digitalRead(boardPins->gpio4) == LOW ? "LOW" : "HIGH");
   const unsigned long checkInterval = 50;
   const unsigned long perRampMaxMs = 170;
   const unsigned long testHardCapMs = 500 + 1000UL;
@@ -7176,8 +7314,10 @@ void testHeaterCurrent(bool lowBatteryAsError) {
   for (int rampIdx = 0; rampIdx < rampCount && !currentDetected; rampIdx++) {
     int duty = rampDuties[rampIdx];
     if (duty > maxRampDuty) {
+      Serial.printf("HEATER_TEST skip pwm=%d above capDuty=%d\n", duty, maxRampDuty);
       continue;
     }
+    Serial.printf("HEATER_TEST pwm=%d\n", duty);
     applyHeaterPwmDuty(duty);
     unsigned long rampStart = millis();
     unsigned long lastCheckTime = 0;
@@ -7197,7 +7337,12 @@ void testHeaterCurrent(bool lowBatteryAsError) {
         lastCheckTime = millis();
         float v = readBatteryVoltageQuiet();
         int adcReading = readHeaterCurrentAdc();
-        snprintf(msg, sizeof(msg), "sample pwm=%d v=%.2f adc=%d", duty, v, adcReading);
+        lastAdc = adcReading;
+        lastDuty = duty;
+        snprintf(msg, sizeof(msg), "HEATER_TEST sample pwm=%d pin=%s v=%.2f adc=%d threshold=%d",
+                 duty,
+                 digitalRead(boardPins->heater) == HIGH ? "HIGH" : "LOW",
+                 v, adcReading, boardPins->heaterDetectAdc);
         Serial.println(msg);
         SerialBLE_println(msg);
 
@@ -7213,7 +7358,7 @@ void testHeaterCurrent(bool lowBatteryAsError) {
           return;
         }
 
-        if (adcReading > HEATER_CURRENT_ADC_THRESHOLD) {
+        if (adcReading > boardPins->heaterDetectAdc) {
           currentDetected = true;
           snprintf(msg, sizeof(msg), "current_detected pwm=%d adc=%d v=%.2f", duty, adcReading, v);
           Serial.println(msg);
@@ -7221,6 +7366,7 @@ void testHeaterCurrent(bool lowBatteryAsError) {
           break;
         }
       }
+      serviceHeaterPwm();
       wdtSafeDelay(10);
     }
   }
@@ -7228,6 +7374,10 @@ void testHeaterCurrent(bool lowBatteryAsError) {
   heaterOff();
 
   if (!currentDetected) {
+    Serial.printf(
+        "HEATER_TEST FAIL no current lastPwm=%d lastAdc=%d threshold=%d FLTB=%s\n",
+        lastDuty, lastAdc, boardPins->heaterDetectAdc,
+        digitalRead(boardPins->gpio4) == LOW ? "LOW" : "HIGH");
     logPowerTestEvent(tag, "FAIL no_current_after_ramp", true);
     if (ERROR_CODE == 0) {
       ERROR_CODE = 5;
@@ -7235,20 +7385,32 @@ void testHeaterCurrent(bool lowBatteryAsError) {
       logError("power_test", 5, "heater_current_not_detected", true);
     }
   } else {
+    Serial.printf("HEATER_TEST PASS pwm=%d adc=%d\n", lastDuty, lastAdc);
     logPowerTestEvent(tag, "PASS", false, false);
   }
 }
 
 void setup() {
+  boardPins = &mainBoardPins();
+  motors.begin(*boardPins);
+  if (boardPins->sharedMotorPwm) {
+    startMainBoardWatchdog();
+  }
+
+  const uint8_t boardEfuseByte = readMainBoardEfuseByte();
   Serial.begin(115200);
   delay(100);
+  Serial.printf("Main board eFuse byte 0x%02X (%s)\n",
+                boardEfuseByte,
+                boardPins->versionName);
   bootBatteryCheckDone = false;
   resetBootTiming();
   logBootCheckpoint("serial_ok");
 
   esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
   bool wokeFromDeepSleep = (wakeCause == ESP_SLEEP_WAKEUP_EXT0);
-  if (wakeCause == ESP_SLEEP_WAKEUP_TIMER && fanDutyTimerWakeContinueSleep()) {
+  if (!boardPins->sharedMotorPwm &&
+      wakeCause == ESP_SLEEP_WAKEUP_TIMER && fanDutyTimerWakeContinueSleep()) {
     return;
   }
   if (wakeCause == ESP_SLEEP_WAKEUP_TIMER) {
@@ -7256,10 +7418,13 @@ void setup() {
   }
 
   releaseFanPinsFromDeepSleepHold();
-  pinMode(sealerFanPwr, OUTPUT);
-  pinMode(sealerFanReverse, OUTPUT);
-  ledcAttach(sealerFanPWM, FAN_PWM_FREQ, FAN_PWM_RESOLUTION);
-  setFanSpeed(0);
+  // Fan power enable on version 1. Heater-fault input on version 2, so it stays undriven.
+  if (!boardPins->gpio4IsHeaterFault) {
+    pinMode(boardPins->gpio4, OUTPUT);
+  }
+  pinMode(boardPins->fanDir, OUTPUT);
+  ledcAttach(boardPins->fanPwm, FAN_PWM_FREQ, FAN_PWM_RESOLUTION);
+  setVacuumFanSpeed(0);
   pinMode(auxFanPin, OUTPUT);
   applyAuxFanOutput(rtcFanScheduleValid && rtcFanOutputOn);
   initHeaterGpioSafe();
@@ -7281,6 +7446,7 @@ void setup() {
 
     logBootTiming("eeprom_load_start");
     loadParametersFromEEPROM();
+    initializeHardwareVersion();
     loadFlushCountFromEEPROM();
     loadBattFullLearnFromEEPROM();
     runDeferredParamEepromSchemaStampIfNeeded();
@@ -7297,6 +7463,9 @@ void setup() {
     runHeaterSafetyBootSequence();
     logOtaBootAttemptToSpiffs();
     circleLeds();
+    if (restoreSleptErrorIfUnset() != 0) {
+      displayErrorCodeLeds(ERROR_CODE);
+    }
 
     is_device_connected = false;
     old_device_connect = false;
@@ -7317,7 +7486,7 @@ void setup() {
     Serial.printf("Free heap: %d bytes\n", ESP.getFreeHeap());
     Serial.printf("Largest free block: %d bytes\n", ESP.getMaxAllocHeap());
 
-    enableM12Drivers();
+    enableMechanismAndFeedDrivers();
     if (motorHomingDeferred) {
       applyLoadedMotorHomingDeferred();
     }
@@ -7325,6 +7494,7 @@ void setup() {
     return;
   }
 
+  clearSleptErrorRtc();
   Serial.println("\n\n=== SETUP STARTING ===");
   Serial.printf("Free heap at startup: %d bytes\n", ESP.getFreeHeap());
   Serial.printf("Largest free block: %d bytes\n", ESP.getMaxAllocHeap());
@@ -7342,6 +7512,7 @@ void setup() {
 
   logBootTiming("eeprom_load_start");
   loadParametersFromEEPROM();
+  initializeHardwareVersion();
   loadFlushCountFromEEPROM();
   loadBattFullLearnFromEEPROM();
   runDeferredParamEepromSchemaStampIfNeeded();
@@ -7393,7 +7564,7 @@ void setup() {
     Serial.println("DEV mode is OFF: inactivity deep sleep is active.");
   }
 
-  enableM12Drivers();
+  enableMechanismAndFeedDrivers();
   {
     const char* deferReason = nullptr;
     if (isHardwareLikelyDisconnectedForUserAction()) {
@@ -7421,6 +7592,7 @@ void setup() {
 }
 
 void loop() {
+  serviceHeaterPwm();
   pollUsbTestCommands();
 
   if (lastActivityMillis == 0) {
@@ -7509,8 +7681,9 @@ void loop() {
     sendSerialToBLE("EEPROM wake alert ended. Normal operation resumed");
   }
 
-  updateM1JamReverse();
-  if (!m1JamReverseActive) {
+  updateMechanismMotorJamReverse();
+  updateCase5JamReopen();
+  if (!mechanismMotorJamReverseActive && !case5JamReopenActive) {
     updateMotorHoming();
   }
   tryStartDeferredHomingIfReady();
@@ -7574,11 +7747,11 @@ void loop() {
       button1Held = false;
       button1DelayActive = false;
       button2DelayActive = false;
-      // Hold-to-run feed must end before the battery load test. Leaving M2
+      // Hold-to-run feed must end before the battery load test. Leaving the feed motor
       // spinning stacks the auger on the heater sag test, and the single-button
       // chain below never sees the release, so the feed cannot be stopped.
       stopManualFeed();
-      setFanSpeed(0);
+      setVacuumFanSpeed(0);
       fanRunning = false;
       button2FeedStarted = false;
       button2DisconnectAlertedForCurrentPress = false;
@@ -7819,16 +7992,16 @@ void loop() {
       }
     }
     
-    // Handle button 2 (Feed Down) and motor3 (fan) - single else-if chain to prevent conflicts
+    // Handle button 2 (Feed Down) and the vacuum fan - single else-if chain to prevent conflicts
     /* One sequential else-if chain handling:
     Button2 just pressed → start delay timer
-    Button2 pressed and delay passed → start M2 feed ramp and M3 fan
+    Button2 pressed and delay passed → start the feed motor ramp and the vacuum fan
       (flush-blocking error codes refuse feed and replay the error LEDs)
-    Button2 pressed continuously → ramp/hold M2 and animate LEDs
-    Button2 just released → stop M2, start fan timer, keep M3 running
-    Fan timer active (< fanDuration) → keep M3 running
-    Fan timer completed (>= fanDuration) → stop M3
-    Default → ensure M3 is stopped (only if not flushing) */
+    Button2 pressed continuously → ramp/hold the feed motor and animate LEDs
+    Button2 just released → stop the feed motor, start the fan timer, keep the vacuum fan running
+    Fan timer active (< fanDuration) → keep the vacuum fan running
+    Fan timer completed (>= fanDuration) → stop vacuum fan
+    Default → ensure the vacuum fan is stopped (only if not flushing) */
     if (button2Pressed && !button2WasPressed) {
       // Button 2 just pressed - start delay timer
       button2PressStartTime = millis();
@@ -7841,8 +8014,8 @@ void loop() {
       button2DelayActive = false;
       button2FanStartTime = millis();
       if (isBlockingFlushError(ERROR_CODE)) {
-        motors.setM2Speed(0);
-        setFanSpeed(0);
+        motors.setFeedMotorSpeed(0);
+        setVacuumFanSpeed(0);
         fanRunning = false;
         button2FeedStarted = false;
         stopManualFeed();
@@ -7859,14 +8032,14 @@ void loop() {
           playHardwareNotConnectedAlert();
           button2DisconnectAlertedForCurrentPress = true;
         }
-        motors.setM2Speed(0);
-        setFanSpeed(0);
+        motors.setFeedMotorSpeed(0);
+        setVacuumFanSpeed(0);
         fanRunning = false;
         button2FeedStarted = false;
         stopManualFeed();
       } else {
         SerialBLE_println("Feed Down Delay Passed - Starting fan and feed ramp");
-        setFanSpeed(400);  // Start M3 fan immediately
+        setVacuumFanSpeed(400);  // Start the vacuum fan immediately
         fanRunning = false;
         button2FeedStarted = true;
         startManualFeed();
@@ -7885,7 +8058,7 @@ void loop() {
                && millis() - lastDualButtonEdgeMillis < DUAL_BUTTON_EDGE_GUARD_MS) {
       // Ignore spurious release after dual-button stop (MCP read flicker).
       stopManualFeed();
-      setFanSpeed(0);
+      setVacuumFanSpeed(0);
       fanRunning = false;
       button2FeedStarted = false;
       button2WasPressed = false;
@@ -7897,13 +8070,13 @@ void loop() {
       button2DisconnectAlertedForCurrentPress = false;
       button2FanStartTime = 0;
       if (feedBlocked) {
-        setFanSpeed(0);
+        setVacuumFanSpeed(0);
         fanRunning = false;
       } else {
         SerialBLE_println("Feed Down Released - Stopping feed, starting fan timer");
         fanStartTime = millis();  // Start fan timer
         fanRunning = true;        // Set fan running flag
-        //setFanSpeed(255);  // Keep fan running during timer
+        //setVacuumFanSpeed(255);  // Keep fan running during timer
       }
     } else if (!button2Pressed && fanRunning && (millis() - fanStartTime < fanDuration * 1000)) {
       // Throttle keep-running status logs to avoid BLE spam in the loop.
@@ -7912,13 +8085,13 @@ void loop() {
         SerialBLE_println("b2 not pressed, fan running, no time out - keep running ");
         lastFanKeepRunningLog = millis();
       }
-      // Fan timer is active - keep M3 running
-      //setFanSpeed(255);  // Keep fan running
+      // Fan timer is active - keep the vacuum fan running
+      //setVacuumFanSpeed(255);  // Keep fan running
     } else if (!button2Pressed && fanRunning && (millis() - fanStartTime >= fanDuration * 1000)) {
-      // Manual-feed fan timer finished. Stop the sealer fan. Aux fan duty is separate.
+      // Manual-feed fan timer finished. Stop the vacuum fan. Aux fan duty is separate.
       SerialBLE_println("b2 not pressed, fan running, time out ");
       Serial.println("Fan timer completed - stopping fan");
-      setFanSpeed(0);
+      setVacuumFanSpeed(0);
       fanRunning = false;
     } else if (!isFlushing) {
       fanRunning = false;
@@ -7939,7 +8112,7 @@ void loop() {
 
   // Battery display and the dual-button latch skip the chain above, and the
   // wasPressed update below would consume the release. Stop a hold-to-run feed
-  // whenever the feed button is up so M2 cannot stay latched.
+  // whenever the feed button is up so the feed motor cannot stay latched.
   if (!button2Pressed && (manualFeedActive || button2FeedStarted)) {
     bool dualGesture = batteryDisplayMode || bothButtonsPressed || bothButtonsPressedNow
         || (millis() - lastDualButtonEdgeMillis < DUAL_BUTTON_EDGE_GUARD_MS);
@@ -7949,7 +8122,7 @@ void loop() {
     button2DelayActive = false;
     button2DisconnectAlertedForCurrentPress = false;
     if (feedBlocked || dualGesture) {
-      setFanSpeed(0);
+      setVacuumFanSpeed(0);
       fanRunning = false;
       SerialBLE_println("Feed stopped - button released outside single-button chain");
     } else {
@@ -7975,8 +8148,8 @@ void loop() {
     heaterOff();
     unsigned long settleStart = millis();
     while (millis() - settleStart < 5000) {
-      motors.setM1Speed(0);
-      motors.setM2Speed(0);
+      motors.setMechanismMotorSpeed(0);
+      motors.setFeedMotorSpeed(0);
       applyHeaterPwmDuty(0);
       feedTaskWatchdog();
       delay(10);
@@ -7990,8 +8163,30 @@ void loop() {
     shutdownBleForPowerDown("inactivity_deep_sleep");
     esp_task_wdt_reset();
     clearChargeHistory();
-    enableDeepSleepWakeSources();
-    esp_deep_sleep_start();
+    if (boardPins->sharedMotorPwm) {
+      // Version 2 cannot deep-sleep: WDI is not an LP GPIO, so it cannot pet.
+      lightSleepUntilButton();
+      if (ERROR_CODE != 0) {
+        displayErrorCodeLeds(ERROR_CODE);
+      }
+      if (!boardPins->gpio4IsHeaterFault) {
+        pinMode(boardPins->gpio4, OUTPUT);
+      }
+      pinMode(boardPins->fanDir, OUTPUT);
+      ledcAttach(boardPins->fanPwm, FAN_PWM_FREQ, FAN_PWM_RESOLUTION);
+      setVacuumFanSpeed(0);
+      is_device_connected = false;
+      old_device_connect = false;
+      serial_streaming_enabled = false;
+      bleEnabled = true;
+      server_setup(false);
+      lastActivityMillis = millis();
+      enableMechanismAndFeedDrivers();
+    } else {
+      enableDeepSleepWakeSources();
+      snapshotErrorCodeForDeepSleep();
+      esp_deep_sleep_start();
+    }
   }
 
   // Flush-only: refuse to keep heating/running if loop task is not on the TWDT.
@@ -8008,7 +8203,7 @@ void loop() {
     updateHeaterPID();
     float heaterTemp = (float)heaterInput;
     unsigned long now = millis();
-    if (!isM1MotorActive()) {
+    if (!isMechanismMotorActive()) {
       if (heaterTemp > K) {
         timeAboveSetpointMillis += (now - lastHeaterCheckMillis);
       }
@@ -8035,7 +8230,7 @@ void loop() {
     }
   }
   if (isFlushing) {
-    if (!m1JamReverseActive) {
+    if (!mechanismMotorJamReverseActive && !case5JamReopenActive) {
       flushSequence();
     }
     if (isFlushing && flushStep != 13) {
@@ -8078,7 +8273,7 @@ void loop() {
     }
   }
   maintainEEPROMErrorIndicator();
-  pollM1FaultLogOnly();
+  pollMechanismMotorFaultLogOnly();
   feedTaskWatchdog();
   delay(1);
 }
@@ -8208,27 +8403,27 @@ void flushSequence() {
       SerialBLE_println(millis());
       SerialBLE_println("Starting fan, waiting before feed");
       stepStartMillis = currentMillis;
-      setFanSpeed(400);  // Start M3 fan immediately
+      setVacuumFanSpeed(400);  // Start the vacuum fan immediately
       break;
     }
 
     case 1:
       currentMillis = millis();
       
-      // Start M2 feed motor after preFeedFan delay
+      // Start the feed motor after preFeedFan delay
       if (!case1FeedStarted && (currentMillis - stepStartMillis >= preFeedFan * 1000)) {
         SerialBLE_println("Pre-feed fan delay complete, starting feed motor");
-        motors.setM2Speed(-400);
+        motors.setFeedMotorSpeed(-400);
         case1FeedStarted = true;
       }
       
-      // Check if feed time (F) has elapsed (counted from when M2 starts, not from case 1 start)
+      // Check if feed time (F) has elapsed (counted from when the feed motor starts, not from case 1 start)
       if (case1FeedStarted && (currentMillis - stepStartMillis >= (preFeedFan + F) * 1000)) {
         setFlushStep(flushStep + 1);
         SerialBLE_print("Moving to Case2:");
         SerialBLE_println(millis());
-        motors.setM2Speed(0);
-        // Don't stop M3 here - case 2 will set it to reverse immediately
+        motors.setFeedMotorSpeed(0);
+        // Don't stop the vacuum fan here - case 2 will set it to reverse immediately
         stepStartMillis = currentMillis;
       }
       break;
@@ -8237,11 +8432,11 @@ void flushSequence() {
       Serial.println("Close motor on");
       mechanismMotorRunning = true;
       motorStartMillis = millis();
-      m1CloseStartTime = millis(); // Record when M1 starts closing
-      motors.setM1Speed(400);
-      // M3 reverse will start in case 3 after fanReverseStartTime delay
-      m3ReverseActive = false; // Reset M3 reverse state
-      m3ReverseCompleted = false; // Reset completion flag
+      mechanismMotorCloseStartTime = millis(); // Record when the mechanism motor starts closing
+      motors.setMechanismMotorSpeed(400);
+      // Vacuum fan reverse will start in case 3 after fanReverseStartTime delay
+      vacuumFanReverseActive = false; // Reset vacuum fan reverse state
+      vacuumFanReverseCompleted = false; // Reset completion flag
       Serial.print("MOTOR START TIME: ");
       Serial.println(motorStartMillis);
       setFlushStep(flushStep + 1);
@@ -8252,25 +8447,25 @@ void flushSequence() {
       break;
 
     case 3:
-      // M3 reverse fan timing during mechanism close (heater starts after case 5)
+      // Vacuum fan reverse timing during mechanism close (heater starts after case 5)
       
-      // Check if it's time to start M3 reverse (based on fanReverseStartTime percentage of typicalOpeningTime)
-      if (!m3ReverseActive && !m3ReverseCompleted && m1CloseStartTime > 0) {
+      // Check if it's time to start vacuum fan reverse (based on fanReverseStartTime percentage of typicalOpeningTime)
+      if (!vacuumFanReverseActive && !vacuumFanReverseCompleted && mechanismMotorCloseStartTime > 0) {
         unsigned long delayMs = (unsigned long)((fanReverseStartTime / 100.0) * typicalOpeningTime * 1000);
-        if (currentMillis - m1CloseStartTime >= delayMs) {
-          SerialBLE_println("Starting M3 reverse");
-          setFanSpeed(-400);  // M3 in reverse at full speed
-          m3ReverseStartTime = currentMillis;
-          m3ReverseActive = true;
+        if (currentMillis - mechanismMotorCloseStartTime >= delayMs) {
+          SerialBLE_println("Starting vacuum fan reverse");
+          setVacuumFanSpeed(-400);  // vacuum fan in reverse at full speed
+          vacuumFanReverseStartTime = currentMillis;
+          vacuumFanReverseActive = true;
         }
       }
       
-      // Check if M3 reverse time has elapsed
-      if (m3ReverseActive && (currentMillis - m3ReverseStartTime >= fanReverseTime * 1000)) {
-        SerialBLE_println("Stopping M3 reverse - time elapsed");
-        setFanSpeed(0);
-        m3ReverseActive = false;
-        m3ReverseCompleted = true; // Mark as completed to prevent restart
+      // Check if vacuum fan reverse time has elapsed
+      if (vacuumFanReverseActive && (currentMillis - vacuumFanReverseStartTime >= fanReverseTime * 1000)) {
+        SerialBLE_println("Stopping vacuum fan reverse - time elapsed");
+        setVacuumFanSpeed(0);
+        vacuumFanReverseActive = false;
+        vacuumFanReverseCompleted = true; // Mark as completed to prevent restart
       }
       
       setFlushStep(flushStep + 1);
@@ -8279,29 +8474,29 @@ void flushSequence() {
       break;
 
     case 4:
-        // Continue checking M3 reverse timing in case 4
-        // Check if it's time to start M3 reverse (if not started yet)
-        if (!m3ReverseActive && !m3ReverseCompleted && m1CloseStartTime > 0) {
+        // Continue checking vacuum fan reverse timing in case 4
+        // Check if it's time to start vacuum fan reverse (if not started yet)
+        if (!vacuumFanReverseActive && !vacuumFanReverseCompleted && mechanismMotorCloseStartTime > 0) {
           unsigned long delayMs = (unsigned long)((fanReverseStartTime / 100.0) * typicalOpeningTime * 1000);
-          if (currentMillis - m1CloseStartTime >= delayMs) {
-            SerialBLE_println("Starting M3 reverse (delayed start)");
-            setFanSpeed(-400);  // M3 in reverse at full speed
-            m3ReverseStartTime = currentMillis;
-            m3ReverseActive = true;
+          if (currentMillis - mechanismMotorCloseStartTime >= delayMs) {
+            SerialBLE_println("Starting vacuum fan reverse (delayed start)");
+            setVacuumFanSpeed(-400);  // vacuum fan in reverse at full speed
+            vacuumFanReverseStartTime = currentMillis;
+            vacuumFanReverseActive = true;
           }
         }
         
-        // Check if M3 reverse time has elapsed
-        if (m3ReverseActive && (currentMillis - m3ReverseStartTime >= fanReverseTime * 1000)) {
-          SerialBLE_println("Stopping M3 reverse - time elapsed");
-          setFanSpeed(0);
-          m3ReverseActive = false;
-          m3ReverseCompleted = true; // Mark as completed to prevent restart
+        // Check if vacuum fan reverse time has elapsed
+        if (vacuumFanReverseActive && (currentMillis - vacuumFanReverseStartTime >= fanReverseTime * 1000)) {
+          SerialBLE_println("Stopping vacuum fan reverse - time elapsed");
+          setVacuumFanSpeed(0);
+          vacuumFanReverseActive = false;
+          vacuumFanReverseCompleted = true; // Mark as completed to prevent restart
         }
         
         case5FeedExecuted = false; // Reset flag when entering case 5
-        m1CurrentLogWindowStartMillis = currentMillis;
-        m1CurrentMaxInWindow = 0.0;
+        mechanismMotorCurrentLogWindowStartMillis = currentMillis;
+        mechanismMotorCurrentMaxInWindow = 0.0;
         setFlushStep(flushStep + 1);
         SerialBLE_print("Moving to Case5:");
         Serial.println(millis());
@@ -8311,21 +8506,21 @@ void flushSequence() {
       if (mechanismMotorRunning && (currentMillis - motorStartMillis > maxOpeningTimeMs()) && ERROR_CODE == 0) {
         SerialBLE_println("Mechanism close timeout in case 5");
         const bool closeSwLow = (digitalRead(microswitchClosePin) == LOW);
-        const float m1A = readM1Current();
+        const float mechanismMotorA = readMechanismMotorCurrent();
         const char* cause = "switch_closed_high_current";
-        if (!closeSwLow && m1A > M1_STALL_CURRENT_A) {
+        if (!closeSwLow && mechanismMotorA > MECHANISM_MOTOR_STALL_CURRENT_A) {
           cause = "jam_stall";
         } else if (!closeSwLow) {
           cause = "switch_open_no_stall";
-        } else if (m1A <= M1_STALL_CURRENT_A) {
+        } else if (mechanismMotorA <= MECHANISM_MOTOR_STALL_CURRENT_A) {
           cause = "switch_closed_low_current";
         }
         char msg[96];
-        snprintf(msg, sizeof(msg), "case5_timeout close_sw=%d m1A=%.2f cause=%s",
-                 closeSwLow ? 1 : 0, m1A, cause);
+        snprintf(msg, sizeof(msg), "case5_timeout close_sw=%d mechanismMotorA=%.2f cause=%s",
+                 closeSwLow ? 1 : 0, mechanismMotorA, cause);
         logError("runtime", 1, msg, false);
-        if (!closeSwLow && m1A > M1_STALL_CURRENT_A) {
-          startM1JamReverse(400);
+        if (!closeSwLow && mechanismMotorA > MECHANISM_MOTOR_STALL_CURRENT_A) {
+          startCase5JamReopen();
           return;
         }
         ERROR_CODE = 1;
@@ -8334,41 +8529,41 @@ void flushSequence() {
         return;
       }
 
-      // Check M3 reverse timing in case 5 (where we wait for mechanism to close)
-      // Check if it's time to start M3 reverse (if not started yet and not completed)
-      if (!m3ReverseActive && !m3ReverseCompleted && m1CloseStartTime > 0) {
+      // Check vacuum fan reverse timing in case 5 (where we wait for mechanism to close)
+      // Check if it's time to start vacuum fan reverse (if not started yet and not completed)
+      if (!vacuumFanReverseActive && !vacuumFanReverseCompleted && mechanismMotorCloseStartTime > 0) {
         unsigned long delayMs = (unsigned long)((fanReverseStartTime / 100.0) * typicalOpeningTime * 1000);
-        if (currentMillis - m1CloseStartTime >= delayMs) {
-          SerialBLE_println("Starting M3 reverse (delayed start in case 5)");
-          setFanSpeed(-400);  // M3 in reverse at full speed
-          m3ReverseStartTime = currentMillis;
-          m3ReverseActive = true;
+        if (currentMillis - mechanismMotorCloseStartTime >= delayMs) {
+          SerialBLE_println("Starting vacuum fan reverse (delayed start in case 5)");
+          setVacuumFanSpeed(-400);  // vacuum fan in reverse at full speed
+          vacuumFanReverseStartTime = currentMillis;
+          vacuumFanReverseActive = true;
         }
       }
       
-      // Check if M3 reverse time has elapsed
-      if (m3ReverseActive && (currentMillis - m3ReverseStartTime >= fanReverseTime * 1000)) {
-        SerialBLE_println("Stopping M3 reverse - time elapsed (in case 5)");
-        setFanSpeed(0);
-        m3ReverseActive = false;
-        m3ReverseCompleted = true; // Mark as completed to prevent restart
+      // Check if vacuum fan reverse time has elapsed
+      if (vacuumFanReverseActive && (currentMillis - vacuumFanReverseStartTime >= fanReverseTime * 1000)) {
+        SerialBLE_println("Stopping vacuum fan reverse - time elapsed (in case 5)");
+        setVacuumFanSpeed(0);
+        vacuumFanReverseActive = false;
+        vacuumFanReverseCompleted = true; // Mark as completed to prevent restart
       }
       
       // Primary check: microswitch closed
-        float m1Current = readM1Current();
-        if (m1Current > m1CurrentMaxInWindow) {
-          m1CurrentMaxInWindow = m1Current;
+        float mechanismMotorCurrent = readMechanismMotorCurrent();
+        if (mechanismMotorCurrent > mechanismMotorCurrentMaxInWindow) {
+          mechanismMotorCurrentMaxInWindow = mechanismMotorCurrent;
         }
-        if (m1CurrentLogWindowStartMillis == 0) {
-          m1CurrentLogWindowStartMillis = currentMillis;
-        } else if (currentMillis - m1CurrentLogWindowStartMillis >= M1_CURRENT_LOG_INTERVAL_MS) {
-          SerialBLE_print("M1 max current (");
-          SerialBLE_print(M1_CURRENT_LOG_INTERVAL_MS / 1000);
+        if (mechanismMotorCurrentLogWindowStartMillis == 0) {
+          mechanismMotorCurrentLogWindowStartMillis = currentMillis;
+        } else if (currentMillis - mechanismMotorCurrentLogWindowStartMillis >= MECHANISM_MOTOR_CURRENT_LOG_INTERVAL_MS) {
+          SerialBLE_print("Mechanism motor max current (");
+          SerialBLE_print(MECHANISM_MOTOR_CURRENT_LOG_INTERVAL_MS / 1000);
           SerialBLE_print("s): ");
-          SerialBLE_print(m1CurrentMaxInWindow);
+          SerialBLE_print(mechanismMotorCurrentMaxInWindow);
           SerialBLE_println(" A");
-          m1CurrentLogWindowStartMillis = currentMillis;
-          m1CurrentMaxInWindow = 0.0;
+          mechanismMotorCurrentLogWindowStartMillis = currentMillis;
+          mechanismMotorCurrentMaxInWindow = 0.0;
         }
       
       if (digitalRead(microswitchClosePin) == LOW) {
@@ -8376,19 +8571,19 @@ void flushSequence() {
         
         // Only execute feed once per case 5
         if (!case5FeedExecuted) {
-        motors.setM2Speed(-400);
+        motors.setFeedMotorSpeed(-400);
           SerialBLE_println("mechanism closed,feed to relieve strain ");
         delay(300); // feed a bit longer
-        motors.setM2Speed(0);
+        motors.setFeedMotorSpeed(0);
           case5FeedExecuted = true; // Mark as executed
         }
         
         // Normal mode: stall current at the close switch is the sealed endstop, not a jam
-        if (m1Current > M1_STALL_CURRENT_A) {
+        if (mechanismMotorCurrent > MECHANISM_MOTOR_STALL_CURRENT_A) {
           SerialBLE_println("Normal mode: Current > 0.5A confirmed");
-        motors.setM1Speed(0);
-        setFanSpeed(0);  // Stop M3 motor
-        m3ReverseActive = false;  // Clear M3 reverse flag
+        motors.setMechanismMotorSpeed(0);
+        setVacuumFanSpeed(0);  // Stop the vacuum fan
+        vacuumFanReverseActive = false;  // Clear vacuum fan reverse flag
         mechanismMotorRunning = false; 
         } else {
           SerialBLE_println("Normal mode: Low current detected, waiting for current > 0.5A");
@@ -8416,7 +8611,7 @@ void flushSequence() {
 
       if (case6CutMotorRunning) {
         if (millis() - case6CutMotorStartMillis >= cutDurationMs) {
-          motors.setM1Speed(0);
+          motors.setMechanismMotorSpeed(0);
           case6CutMotorRunning = false;
           case6CutMotorRun = true;
           timeAboveCutModeTempMillis = 0;
@@ -8430,7 +8625,7 @@ void flushSequence() {
 
       if (case6PrecoolCutRunning) {
         if (millis() - case6PrecoolCutStartMillis >= cutDurationMs) {
-          motors.setM1Speed(0);
+          motors.setMechanismMotorSpeed(0);
           case6PrecoolCutRunning = false;
           SerialBLE_println("Pre-cooling cut pulse complete");
           setFlushStep(flushStep + 1);
@@ -8449,7 +8644,7 @@ void flushSequence() {
       if (cutBag && !case6CutMotorRun && (timeAboveSetpointMillis >= (unsigned long)(H * 1000))) {
         SerialBLE_println("Cut bag mode: Running cut motor after H (heater paused during cut motor)");
         Serial.printf("DEBUG: MOTOR_CUT_TIME = %.3f seconds\n", MOTOR_CUT_TIME);
-        motors.setM1Speed(400);
+        motors.setMechanismMotorSpeed(400);
         case6CutMotorRunning = true;
         case6CutMotorStartMillis = currentMillis;
         break;
@@ -8478,7 +8673,7 @@ void flushSequence() {
 
         if (cutBag && case6CutMotorRun) {
           SerialBLE_println("Cut bag mode: Running pre-cooling cut pulse");
-          motors.setM1Speed(400);
+          motors.setMechanismMotorSpeed(400);
           case6PrecoolCutRunning = true;
           case6PrecoolCutStartMillis = currentMillis;
           break;
@@ -8527,11 +8722,11 @@ void flushSequence() {
         case10FanStarted = false;
         mechanismMotorRunning = true;
         motorStartMillis = millis();
-        m1OpenStallHighSinceMs = 0;
-        motors.setM1Speed(-400);
+        mechanismMotorOpenStallHighSinceMs = 0;
+        motors.setMechanismMotorSpeed(-400);
         SerialBLE_print("MOTOR START TIME: ");
         Serial.println(motorStartMillis);
-        motors.setM2Speed(400);
+        motors.setFeedMotorSpeed(400);
         setFlushStep(flushStep + 1);
         SerialBLE_print("Moving to Case 8: ");
         SerialBLE_println(millis());
@@ -8545,7 +8740,7 @@ void flushSequence() {
           (currentMillis - motorStartMillis > maxOpeningTimeMs()) &&
           ERROR_CODE == 0) {
         SerialBLE_println("Mechanism open timeout in case 8");
-        motors.setM1Speed(0);
+        motors.setMechanismMotorSpeed(0);
         mechanismMotorRunning = false;
         ERROR_CODE = 1;
         stopEverything();
@@ -8554,21 +8749,21 @@ void flushSequence() {
       }
 
       int sw = digitalRead(microswitchOpenPin);
-      // Stop M1 immediately when open switch closes to prevent overshoot
+      // Stop the mechanism motor immediately when open switch closes to prevent overshoot
       if (sw == LOW) {
         openSwitchLatched = true;
-        motors.setM1Speed(0);
+        motors.setMechanismMotorSpeed(0);
         mechanismMotorRunning = false;
-        m1OpenStallHighSinceMs = 0;
+        mechanismMotorOpenStallHighSinceMs = 0;
       } else if (mechanismMotorRunning && ERROR_CODE == 0 &&
-                 isM1OpenStallDetected(motorStartMillis)) {
+                 isMechanismMotorOpenStallDetected(motorStartMillis)) {
         SerialBLE_println("Mechanism open stall in case 8");
-        startM1JamReverse(-400);
+        startMechanismMotorJamReverse(-400);
         return;
       }
       if (currentMillis - stepStartMillis >= backupTime * 1000) {
         Serial.println("Stop backing bag up");
-        motors.setM2Speed(0);
+        motors.setFeedMotorSpeed(0);
         setFlushStep(flushStep + 1);
         SerialBLE_print("Moving to Case9: ");
         SerialBLE_println(millis());
@@ -8589,7 +8784,7 @@ void flushSequence() {
           (currentMillis - motorStartMillis > maxOpeningTimeMs()) &&
           ERROR_CODE == 0) {
         SerialBLE_println("Mechanism open timeout in case 10");
-        motors.setM1Speed(0);
+        motors.setMechanismMotorSpeed(0);
         mechanismMotorRunning = false;
         ERROR_CODE = 1;
         stopEverything();
@@ -8603,13 +8798,13 @@ void flushSequence() {
           SerialBLE_println("Open switch latched, open timeout cleared");
         }
         openSwitchLatched = true;
-        motors.setM1Speed(0);
+        motors.setMechanismMotorSpeed(0);
         mechanismMotorRunning = false;
-        m1OpenStallHighSinceMs = 0;
+        mechanismMotorOpenStallHighSinceMs = 0;
       } else if (mechanismMotorRunning && !openSwitchLatched && ERROR_CODE == 0 &&
-                 isM1OpenStallDetected(motorStartMillis)) {
+                 isMechanismMotorOpenStallDetected(motorStartMillis)) {
         SerialBLE_println("Mechanism open stall in case 10");
-        startM1JamReverse(-400);
+        startMechanismMotorJamReverse(-400);
         return;
       }
 
@@ -8625,8 +8820,8 @@ void flushSequence() {
       if (openSwitchLatched) {
         if (!case10BackupStarted) {
           SerialBLE_println("Stop opening, starting backup");
-          motors.setM2Speed(400);  // M2 in reverse for backup
-          SerialBLE_println("M2 STARTED BACKUP");
+          motors.setFeedMotorSpeed(400);  // feed motor in reverse for backup
+          SerialBLE_println("Feed motor started backup");
           yield();
           case10BackupStartTime = currentMillis;
           case10BackupStarted = true;
@@ -8635,8 +8830,8 @@ void flushSequence() {
         if (case10BackupStarted && (currentMillis - case10BackupStartTime >= backupTimeAfterReopen * 1000)) {
           if (!case10FanStarted) {
             SerialBLE_println("Backup complete, stopping backup and activating fan");
-            motors.setM2Speed(0);
-            setFanSpeed(400);
+            motors.setFeedMotorSpeed(0);
+            setVacuumFanSpeed(400);
             stepStartMillis = currentMillis;
             case10FanStarted = true;
           }
@@ -8644,7 +8839,7 @@ void flushSequence() {
 
         if (case10BackupStarted && case10FanStarted && (currentMillis - stepStartMillis >= postCoolingFanDuration * 1000)) {
           SerialBLE_println("Fan delay complete, starting feed motors");
-          motors.setM2Speed(-400);
+          motors.setFeedMotorSpeed(-400);
           stepStartMillis = currentMillis;
           case10FanStarted = false;
           case10BackupStarted = false;
@@ -8660,8 +8855,8 @@ void flushSequence() {
     case 11:
       if (currentMillis - stepStartMillis >= continueFeeder * 1000) {
         SerialBLE_println("STOP Feeding bag, keep fan running");
-        motors.setM2Speed(0);
-        // Keep M3 running - don't stop it here, case 12 will handle fan duration
+        motors.setFeedMotorSpeed(0);
+        // Keep the vacuum fan running - don't stop it here, case 12 will handle fan duration
         stepStartMillis = currentMillis;
         setFlushStep(flushStep + 1);
         SerialBLE_print("Moving to Case12:");
@@ -8672,7 +8867,7 @@ void flushSequence() {
     case 12:
       if (currentMillis - stepStartMillis >= fanDuration * 1000) {
         SerialBLE_println("STOP fan after fanDuration");
-        setFanSpeed(0);// Stop M3 motor/fan
+        setVacuumFanSpeed(0);// Stop the vacuum fan
         stepStartMillis = currentMillis;
         setFlushStep(flushStep + 1);
         SerialBLE_print("Moving to Case13:");
@@ -8809,7 +9004,7 @@ void startManualFeed() {
   manualFeedActive = true;
   manualFeedStartMillis = millis();
   manualFeedLastSpeed = MANUAL_FEED_START_SPEED;
-  motors.setM2Speed(manualFeedLastSpeed);
+  motors.setFeedMotorSpeed(manualFeedLastSpeed);
   updateFeedButtonLeds(true);
 }
 
@@ -8817,7 +9012,7 @@ void stopManualFeed() {
   manualFeedActive = false;
   manualFeedStartMillis = 0;
   manualFeedLastSpeed = 0;
-  motors.setM2Speed(0);
+  motors.setFeedMotorSpeed(0);
   // Battery readout and flush own the panel LEDs. Clearing them here wiped the
   // charge display when feed was cancelled by the other button.
   if (batteryDisplayMode || flushOwnsControlPanelLeds()) {
@@ -8842,7 +9037,7 @@ void updateManualFeedRamp() {
   }
 
   if (targetSpeed != manualFeedLastSpeed) {
-    motors.setM2Speed(targetSpeed);
+    motors.setFeedMotorSpeed(targetSpeed);
     manualFeedLastSpeed = targetSpeed;
   }
   updateFeedButtonLeds(false);
@@ -10041,7 +10236,7 @@ static bool shouldRefreshBatteryCache(bool forceRefresh) {
     return true;
   }
   if ((millis() - batteryAssessment.lastAssessMs) >= BATTERY_ASSESS_CACHE_MS) {
-    return !isFlushing && !heaterOn && !heaterOutputOn && !isM1MotorActive();
+    return !isFlushing && !heaterOn && !heaterOutputOn && !isMechanismMotorActive();
   }
   return false;
 }
@@ -10113,7 +10308,11 @@ float readBatteryVoltageQuiet() {
 
 static float heaterCurrentFromAdc(int analogValue) {
   float voltage = analogValue * (3.3f / 4095.0f);
-  return voltage / 2.0f;
+  float voltsPerAmp = boardPins->heaterVoltsPerAmp;
+  if (voltsPerAmp < 0.01f) {
+    voltsPerAmp = 2.0f;
+  }
+  return voltage / voltsPerAmp;
 }
 
 float readHeaterCurrentQuiet() {
@@ -10367,6 +10566,7 @@ bool assessBatteryUsable(const char* tag, bool forceRefresh, bool* outFlushAllow
     applyHeaterPwmDuty(duty);
     unsigned long start = millis();
     while (millis() - start < batteryAssessSettleMs) {
+      serviceHeaterPwm();
       feedTaskWatchdog();
       wdtSafeDelay(5);
     }
@@ -10484,12 +10684,13 @@ void latchLowBatteryStop(const char* reason) {
   LEDErrorCode(2);
 }
 
-bool isM1MotorActive() {
+bool isMechanismMotorActive() {
   return mechanismMotorRunning
       || case6CutMotorRunning
       || case6PrecoolCutRunning
       || motorHomingActive
-      || m1JamReverseActive;
+      || mechanismMotorJamReverseActive
+      || case5JamReopenActive;
 }
 
 void initBrownoutStreak() {
@@ -10627,21 +10828,21 @@ bool canStartDeferredHomingRetry() {
   return !motorHomingRetrySuppressed;
 }
 
-void recordMotorHomingFailure(uint8_t phase, unsigned long elapsedMs, int openSw, int closeSw, int m1Nfault) {
+void recordMotorHomingFailure(uint8_t phase, unsigned long elapsedMs, int openSw, int closeSw, int mechanismMotorNfault) {
   motorHomingConsecutiveFailures++;
   const char* phaseName = motorHomingPhaseName(phase);
   const char* deferReason = motorHomingDeferReason[0] ? motorHomingDeferReason : "unknown";
 
   char msg[160];
   snprintf(msg, sizeof(msg),
-           "attempt_fail attempt=%u/%u phase=%s reason=motor_timeout elapsed_ms=%lu open_sw=%d close_sw=%d m1_nfault=%d defer_reason=%s",
+           "attempt_fail attempt=%u/%u phase=%s reason=motor_timeout elapsed_ms=%lu open_sw=%d close_sw=%d mechanism_motor_nfault=%d defer_reason=%s",
            (unsigned)motorHomingConsecutiveFailures,
            (unsigned)HOMING_DEFER_MAX_CONSECUTIVE_FAILURES,
            phaseName,
            elapsedMs,
            openSw,
            closeSw,
-           m1Nfault,
+           mechanismMotorNfault,
            deferReason);
   logPowerTestEvent("homing_defer", msg, true);
 
@@ -10663,18 +10864,18 @@ void abortMotorHomingOnTimeout(uint8_t phase) {
   unsigned long elapsedMs = millis() - motorHomingPhaseStartMillis;
   int openSw = (digitalRead(microswitchOpenPin) == LOW) ? 1 : 0;
   int closeSw = (digitalRead(microswitchClosePin) == LOW) ? 1 : 0;
-  int m1Nfault = digitalRead(M1NFAULT_PIN);
+  int mechanismMotorNfault = digitalRead(boardPins->m1Fault);
   const char* phaseName = motorHomingPhaseName(phase);
 
   char humanLine[128];
   snprintf(humanLine, sizeof(humanLine),
-           "Homing FAILED (timeout): phase=%s elapsed_ms=%lu open_sw=%d close_sw=%d m1_nfault=%d",
-           phaseName, elapsedMs, openSw, closeSw, m1Nfault);
+           "Homing FAILED (timeout): phase=%s elapsed_ms=%lu open_sw=%d close_sw=%d mechanism_motor_nfault=%d",
+           phaseName, elapsedMs, openSw, closeSw, mechanismMotorNfault);
   Serial.println(humanLine);
   SerialBLE_println(humanLine);
 
   if (motorHomingDeferred) {
-    recordMotorHomingFailure(phase, elapsedMs, openSw, closeSw, m1Nfault);
+    recordMotorHomingFailure(phase, elapsedMs, openSw, closeSw, mechanismMotorNfault);
   }
 
   if (ERROR_CODE == 0) {
@@ -10683,7 +10884,7 @@ void abortMotorHomingOnTimeout(uint8_t phase) {
     stopEverything();
     LEDErrorCode(ERROR_CODE);
   }
-  motors.setM1Speed(0);
+  motors.setMechanismMotorSpeed(0);
   mechanismMotorRunning = false;
   motorHomingActive = false;
   motorHomingPhase = HOMING_IDLE;
@@ -10778,7 +10979,7 @@ bool shouldDeferHomingAtBoot(const char** reason) {
 
 void tryStartDeferredHomingIfReady() {
   // Retry when homing was deferred; ERROR_CODE is not part of this gate (cleared on assess pass).
-  if (!motorHomingDeferred || motorHomingActive || isFlushing || m1JamReverseActive) {
+  if (!motorHomingDeferred || motorHomingActive || isFlushing || mechanismMotorJamReverseActive) {
     return;
   }
   if (isHardwareLikelyDisconnectedForUserAction()) {
@@ -11101,26 +11302,30 @@ bool acceptFlushCancel(bool button1Pressed, bool button2Pressed) {
 void stopFlushActiveOperations() {
   heaterOn = false;
   heaterOff();
-  motors.setM2Speed(0);
-  if (m1JamReverseActive) {
-    motors.setM1Speed(0);
-    clearM1JamReverseState();
+  motors.setFeedMotorSpeed(0);
+  if (mechanismMotorJamReverseActive) {
+    motors.setMechanismMotorSpeed(0);
+    clearMechanismMotorJamReverseState();
+  }
+  if (case5JamReopenActive) {
+    motors.setMechanismMotorSpeed(0);
+    clearCase5JamReopenState();
   }
   if (case6CutMotorRunning) {
-    motors.setM1Speed(0);
+    motors.setMechanismMotorSpeed(0);
     case6CutMotorRunning = false;
   }
   case6PrecoolCutRunning = false;
   cutMotorRunning = false;
   fanRunning = false;
-  setFanSpeed(0);
+  setVacuumFanSpeed(0);
 }
 
 void clearFlushStateForCancel() {
   bool wasFlushing = isFlushing;
-  motors.setM2Speed(0);
-  motors.setM1Speed(0);
-  setFanSpeed(0);
+  motors.setFeedMotorSpeed(0);
+  motors.setMechanismMotorSpeed(0);
+  setVacuumFanSpeed(0);
   heaterOff();
   stopManualFeed();
 
@@ -11143,19 +11348,20 @@ void clearFlushStateForCancel() {
   case10FanStarted = false;
   case10BackupStarted = false;
   openSwitchLatched = false;
-  m3ReverseActive = false;
-  m3ReverseCompleted = false;
-  m1CloseStartTime = 0;
-  m3ReverseStartTime = 0;
+  vacuumFanReverseActive = false;
+  vacuumFanReverseCompleted = false;
+  mechanismMotorCloseStartTime = 0;
+  vacuumFanReverseStartTime = 0;
   timeAboveSetpointMillis = 0;
   timeAboveCutModeTempMillis = 0;
   maxHeaterWallTimeMs = 0;
   heaterTargetTemp = K;
-  m1CurrentLogWindowStartMillis = 0;
-  m1CurrentMaxInWindow = 0.0;
+  mechanismMotorCurrentLogWindowStartMillis = 0;
+  mechanismMotorCurrentMaxInWindow = 0.0;
   heaterMaxWallAtFlushStart = false;
   heaterMaxWallThisFlush = false;
-  clearM1JamReverseState();
+  clearMechanismMotorJamReverseState();
+  clearCase5JamReopenState();
   if (wasFlushing) {
     noteFlushEndedForFanDuty(false);
   }
@@ -11212,7 +11418,7 @@ bool abortFlushForCancel() {
     return false;
   }
 
-  motors.setM1Speed(0);
+  motors.setMechanismMotorSpeed(0);
   mechanismMotorRunning = false;
   setFlushStep(FLUSH_STEP_CANCEL_COOL);
   stepStartMillis = millis();
@@ -11226,9 +11432,9 @@ void stopEverything() {
   if (wasFlushing) {
     logFlushEvent("flush_event", 0, "abort", true);
   }
-  motors.setM2Speed(0);
-  motors.setM1Speed(0);
-  setFanSpeed(0);  // Stop M3 motor
+  motors.setFeedMotorSpeed(0);
+  motors.setMechanismMotorSpeed(0);
+  setVacuumFanSpeed(0);  // Stop the vacuum fan
   heaterOff();
   stopManualFeed();
   button2FeedStarted = false;
@@ -11257,17 +11463,18 @@ void stopEverything() {
   case10FanStarted = false;
   case10BackupStarted = false;
   openSwitchLatched = false;
-  m3ReverseActive = false;
-  m3ReverseCompleted = false;
-  m1CloseStartTime = 0;
-  m3ReverseStartTime = 0;
+  vacuumFanReverseActive = false;
+  vacuumFanReverseCompleted = false;
+  mechanismMotorCloseStartTime = 0;
+  vacuumFanReverseStartTime = 0;
   timeAboveSetpointMillis = 0;
   timeAboveCutModeTempMillis = 0;
   maxHeaterWallTimeMs = 0;
   heaterTargetTemp = K;
-  m1CurrentLogWindowStartMillis = 0;
-  m1CurrentMaxInWindow = 0.0;
-  clearM1JamReverseState();
+  mechanismMotorCurrentLogWindowStartMillis = 0;
+  mechanismMotorCurrentMaxInWindow = 0.0;
+  clearMechanismMotorJamReverseState();
+  clearCase5JamReopenState();
 
   for (int i = 0; i < totalLeds; i++) {
     mcp_digitalWrite(getLedPin(i), LOW);
@@ -11613,9 +11820,9 @@ void locateMotorPos() {
     return;
   }
   startMotorHoming(motorHomingDeferred && isBatteryOkForHeaterTest());
-  while (motorHomingActive || m1JamReverseActive) {
-    if (m1JamReverseActive) {
-      updateM1JamReverse();
+  while (motorHomingActive || mechanismMotorJamReverseActive) {
+    if (mechanismMotorJamReverseActive) {
+      updateMechanismMotorJamReverse();
     } else {
       updateMotorHoming();
     }
@@ -11651,31 +11858,31 @@ void updateMotorHoming() {
       Serial.println(motorHomingStartOpenSwitchClosed);
       if (motorHomingStartOpenSwitchClosed) {
         Serial.println("Motor is OPEN (switch closed), partially closing to confirm...");
-        motors.setM1Speed(400);
+        motors.setMechanismMotorSpeed(400);
         mechanismMotorRunning = true;
         motorHomingPhase = HOMING_PARTIAL_CLOSE;
       } else {
         Serial.println("Motor is NOT fully OPEN (switch open), opening fully...");
-        motors.setM1Speed(-400);
+        motors.setMechanismMotorSpeed(-400);
         mechanismMotorRunning = true;
         motorHomingPhase = HOMING_OPEN_FULL;
-        m1OpenStallHighSinceMs = 0;
+        mechanismMotorOpenStallHighSinceMs = 0;
       }
       motorHomingPhaseStartMillis = millis();
       break;
     }
     case HOMING_PARTIAL_CLOSE: {
       if (millis() - motorHomingPhaseStartMillis > maxOpeningTimeMs()) {
-        if (digitalRead(microswitchClosePin) != LOW && readM1Current() > M1_STALL_CURRENT_A) {
+        if (digitalRead(microswitchClosePin) != LOW && readMechanismMotorCurrent() > MECHANISM_MOTOR_STALL_CURRENT_A) {
           unsigned long elapsedMs = millis() - motorHomingPhaseStartMillis;
           int openSw = (digitalRead(microswitchOpenPin) == LOW) ? 1 : 0;
           int closeSw = (digitalRead(microswitchClosePin) == LOW) ? 1 : 0;
-          int m1Nfault = digitalRead(M1NFAULT_PIN);
+          int mechanismMotorNfault = digitalRead(boardPins->m1Fault);
           SerialBLE_println("Homing close timeout jam — reversing");
           if (motorHomingDeferred) {
-            recordMotorHomingFailure(motorHomingPhase, elapsedMs, openSw, closeSw, m1Nfault);
+            recordMotorHomingFailure(motorHomingPhase, elapsedMs, openSw, closeSw, mechanismMotorNfault);
           }
-          startM1JamReverse(400);
+          startMechanismMotorJamReverse(400);
           motorHomingActive = false;
           motorHomingPhase = HOMING_IDLE;
           return;
@@ -11692,14 +11899,14 @@ void updateMotorHoming() {
     }
     case HOMING_CLOSE_EXTRA: {
       if (millis() - motorHomingPhaseStartMillis >= 500UL) {
-        motors.setM1Speed(0);
+        motors.setMechanismMotorSpeed(0);
         mechanismMotorRunning = false;
         Serial.println("Motor is NOT fully OPEN (switch open), opening fully...");
-        motors.setM1Speed(-400);
+        motors.setMechanismMotorSpeed(-400);
         mechanismMotorRunning = true;
         motorHomingPhase = HOMING_OPEN_FULL;
         motorHomingPhaseStartMillis = millis();
-        m1OpenStallHighSinceMs = 0;
+        mechanismMotorOpenStallHighSinceMs = 0;
       }
       break;
     }
@@ -11709,11 +11916,11 @@ void updateMotorHoming() {
         return;
       }
       if (digitalRead(microswitchOpenPin) == LOW) {
-        motors.setM1Speed(0);
+        motors.setMechanismMotorSpeed(0);
         mechanismMotorRunning = false;
         motorHomingActive = false;
         motorHomingPhase = HOMING_IDLE;
-        m1OpenStallHighSinceMs = 0;
+        mechanismMotorOpenStallHighSinceMs = 0;
         Serial.println("Motor opened fully and positioned (open switch closed).");
         Serial.println("Motor positioning complete.");
         if (motorHomingDeferred) {
@@ -11722,16 +11929,16 @@ void updateMotorHoming() {
         if (cancelRecoveryHomingPending) {
           completeCancelRecoveryReady();
         }
-      } else if (ERROR_CODE == 0 && isM1OpenStallDetected(motorHomingPhaseStartMillis)) {
+      } else if (ERROR_CODE == 0 && isMechanismMotorOpenStallDetected(motorHomingPhaseStartMillis)) {
         unsigned long elapsedMs = millis() - motorHomingPhaseStartMillis;
         int openSw = (digitalRead(microswitchOpenPin) == LOW) ? 1 : 0;
         int closeSw = (digitalRead(microswitchClosePin) == LOW) ? 1 : 0;
-        int m1Nfault = digitalRead(M1NFAULT_PIN);
+        int mechanismMotorNfault = digitalRead(boardPins->m1Fault);
         SerialBLE_println("Homing open stall — reversing");
         if (motorHomingDeferred) {
-          recordMotorHomingFailure(motorHomingPhase, elapsedMs, openSw, closeSw, m1Nfault);
+          recordMotorHomingFailure(motorHomingPhase, elapsedMs, openSw, closeSw, mechanismMotorNfault);
         }
-        startM1JamReverse(-400);
+        startMechanismMotorJamReverse(-400);
         motorHomingActive = false;
         motorHomingPhase = HOMING_IDLE;
         return;
@@ -11757,7 +11964,7 @@ void LEDErrorCode(int errorCode) { // Modified to accept errorCode
 }
 
 void checkMotorFaults() {
-  if (getM12Fault() && ERROR_CODE == 0) {
+  if (getMechanismAndFeedFault() && ERROR_CODE == 0) {
         SerialBLE_println("Motor Fault Detected!");
     ERROR_CODE = 4;
     stopEverything();
@@ -11770,7 +11977,7 @@ void updateHeaterPID() {
   heaterSetpoint = heaterTargetTemp;
   heaterInput = readTemperature();
 
-  if (isM1MotorActive()) {
+  if (isMechanismMotorActive()) {
     applyHeaterPwmDuty(0);
     return;
   }
@@ -11807,7 +12014,7 @@ void updateHeaterPID() {
     SerialBLE_print(" C, PWM: ");
     SerialBLE_println((int)heaterOutput);
     Serial.printf("Heater Debug: GPIO%d PWM=%d, setpoint=%.1f, input=%.1f\n",
-                  heaterPin, (int)heaterOutput, heaterSetpoint, heaterInput);
+                  boardPins->heater, (int)heaterOutput, heaterSetpoint, heaterInput);
     lastHeaterControlLogMillis = now;
   }
 }
@@ -11815,11 +12022,11 @@ void updateHeaterPID() {
 void heaterOff() {
   heaterOutput = 0.0;
   applyHeaterPwmDuty(0);
-  Serial.printf("Heater OFF: GPIO%d PWM=0\n", heaterPin);
+  Serial.printf("Heater OFF: GPIO%d PWM=0\n", boardPins->heater);
   heaterOn = false;
 }
 
-// Motor 3 control functions (PWM fan)
+// Vacuum fan control functions
 bool isValidFanDutyPercent(uint8_t percent) {
   return percent == 0 || percent == 25 || percent == 50 || percent == 75 || percent == 100;
 }
@@ -12050,25 +12257,35 @@ String buildFanDutyStatusMessage() {
 
 void holdFanPinsForDeepSleep(bool auxOn, bool detachLedc) {
   if (detachLedc) {
-    setFanSpeed(0);
-    ledcDetach(sealerFanPWM);
+    setVacuumFanSpeed(0);
+    ledcDetach(boardPins->fanPwm);
   }
-  pinMode(sealerFanPwr, OUTPUT);
-  pinMode(sealerFanReverse, OUTPUT);
-  pinMode(sealerFanPWM, OUTPUT);
+  // Heater-fault input on version 2. Do not drive it.
+  const bool drivePower = !boardPins->gpio4IsHeaterFault;
+  if (drivePower) {
+    pinMode(boardPins->gpio4, OUTPUT);
+  }
+  pinMode(boardPins->fanDir, OUTPUT);
+  pinMode(boardPins->fanPwm, OUTPUT);
   pinMode(auxFanPin, OUTPUT);
-  digitalWrite(sealerFanPwr, LOW);
-  digitalWrite(sealerFanReverse, LOW);
-  digitalWrite(sealerFanPWM, LOW);
+  if (drivePower) {
+    digitalWrite(boardPins->gpio4, LOW);
+  }
+  digitalWrite(boardPins->fanDir, LOW);
+  digitalWrite(boardPins->fanPwm, LOW);
   int auxLevel = auxOn ? 1 : 0;
   digitalWrite(auxFanPin, auxLevel);
-  gpio_set_level((gpio_num_t)sealerFanPwr, 0);
-  gpio_set_level((gpio_num_t)sealerFanReverse, 0);
-  gpio_set_level((gpio_num_t)sealerFanPWM, 0);
+  if (drivePower) {
+    gpio_set_level((gpio_num_t)boardPins->gpio4, 0);
+  }
+  gpio_set_level((gpio_num_t)boardPins->fanDir, 0);
+  gpio_set_level((gpio_num_t)boardPins->fanPwm, 0);
   gpio_set_level((gpio_num_t)auxFanPin, auxLevel);
-  gpio_hold_en((gpio_num_t)sealerFanPwr);
-  gpio_hold_en((gpio_num_t)sealerFanReverse);
-  gpio_hold_en((gpio_num_t)sealerFanPWM);
+  if (drivePower) {
+    gpio_hold_en((gpio_num_t)boardPins->gpio4);
+  }
+  gpio_hold_en((gpio_num_t)boardPins->fanDir);
+  gpio_hold_en((gpio_num_t)boardPins->fanPwm);
   gpio_hold_en((gpio_num_t)auxFanPin);
   gpio_deep_sleep_hold_en();
   lastAuxFanLevel = auxLevel ? HIGH : LOW;
@@ -12102,6 +12319,135 @@ void enableDeepSleepWakeSources() {
   }
 }
 
+void petSleepWatchdog(uint64_t& lastPetUs) {
+  petMainBoardWatchdog(nullptr);
+  lastPetUs = mainBoardWatchdogLastPetUs();
+}
+
+// ext0 is level triggered. One low sample during a pet wake is not a press.
+// 10 ms matches TEST_SLEEP_BUTTONS. 10 us is one sample and wakes on a glitch.
+bool panelWakeHeldLow(uint64_t& lastPetUs) {
+  if (rtc_gpio_get_level((gpio_num_t)controlPanelWake) != 0) {
+    return false;
+  }
+  uint64_t startUs = esp_clk_rtc_time();
+  while (esp_clk_rtc_time() - startUs < 10000) {
+    if (esp_clk_rtc_time() - lastPetUs >= MAIN_BOARD_WDT_PET_US) {
+      petSleepWatchdog(lastPetUs);
+    }
+    if (rtc_gpio_get_level((gpio_num_t)controlPanelWake) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void updateHeldAuxFanLevel() {
+  int auxLevel = (rtcFanOutputOn != 0) ? 1 : 0;
+  gpio_hold_dis((gpio_num_t)auxFanPin);
+  gpio_set_level((gpio_num_t)auxFanPin, auxLevel);
+  gpio_hold_en((gpio_num_t)auxFanPin);
+  lastAuxFanLevel = auxLevel ? HIGH : LOW;
+}
+
+void lightSleepUntilButton() {
+  // Light sleep stops esp_timer, so this path pets WDI itself and must not
+  // also run the periodic pet. A second falling edge in the close window resets the board.
+  pinMode(controlPanelWake, INPUT_PULLUP);
+  if (digitalRead(controlPanelWake) == LOW) {
+    releaseFanPinsFromDeepSleepHold();
+    return;
+  }
+
+  stopMainBoardWatchdog();
+  uint64_t lastPetUs = mainBoardWatchdogLastPetUs();
+  if (lastPetUs == 0) {
+    petSleepWatchdog(lastPetUs);
+  }
+
+  rtc_gpio_init((gpio_num_t)controlPanelWake);
+  rtc_gpio_set_direction((gpio_num_t)controlPanelWake, RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pulldown_dis((gpio_num_t)controlPanelWake);
+  rtc_gpio_pullup_en((gpio_num_t)controlPanelWake);
+
+  uint64_t settleStartUs = esp_clk_rtc_time();
+  while (esp_clk_rtc_time() - settleStartUs < 5000) {
+    if (esp_clk_rtc_time() - lastPetUs >= MAIN_BOARD_WDT_PET_US) {
+      petSleepWatchdog(lastPetUs);
+    }
+    feedTaskWatchdog();
+  }
+
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)controlPanelWake, 0);
+
+  while (!panelWakeHeldLow(lastPetUs)) {
+    feedTaskWatchdog();
+    uint64_t sincePetUs = esp_clk_rtc_time() - lastPetUs;
+    if (sincePetUs >= MAIN_BOARD_WDT_PET_US) {
+      petSleepWatchdog(lastPetUs);
+      continue;
+    }
+    if (rtcFanDeadlineUs != 0 && fanDutyNowUs() >= rtcFanDeadlineUs) {
+      advanceFanDutyPhase();
+      updateHeldAuxFanLevel();
+      continue;
+    }
+
+    uint64_t remainPetUs = MAIN_BOARD_WDT_PET_US - sincePetUs;
+    uint64_t sliceUs = remainPetUs;
+    bool fanSooner = false;
+    if (rtcFanDeadlineUs != 0) {
+      uint64_t nowFanUs = fanDutyNowUs();
+      if (rtcFanDeadlineUs > nowFanUs) {
+        uint64_t remainFanUs = rtcFanDeadlineUs - nowFanUs;
+        if (remainFanUs < sliceUs) {
+          sliceUs = remainFanUs;
+          fanSooner = true;
+        }
+      }
+    }
+
+    uint64_t sleepUs = sliceUs;
+    if (!fanSooner && sleepUs > 2000) {
+      sleepUs -= 2000;
+    }
+    if (sleepUs >= 5000 && esp_sleep_enable_timer_wakeup(sleepUs) == ESP_OK) {
+      esp_light_sleep_start();
+      continue;
+    }
+
+    while (esp_clk_rtc_time() - lastPetUs < MAIN_BOARD_WDT_PET_US) {
+      if (panelWakeHeldLow(lastPetUs)) {
+        break;
+      }
+      if (rtcFanDeadlineUs != 0 && fanDutyNowUs() >= rtcFanDeadlineUs) {
+        break;
+      }
+    }
+    if (panelWakeHeldLow(lastPetUs)) {
+      break;
+    }
+    if (rtcFanDeadlineUs != 0 && fanDutyNowUs() >= rtcFanDeadlineUs) {
+      advanceFanDutyPhase();
+      updateHeldAuxFanLevel();
+      continue;
+    }
+    petSleepWatchdog(lastPetUs);
+  }
+
+  releaseFanPinsFromDeepSleepHold();
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  rtc_gpio_deinit((gpio_num_t)controlPanelWake);
+  pinMode(controlPanelWake, INPUT_PULLUP);
+  // Do not pulse WDI inside the close window of the last pet. The restarted
+  // timer's first edge is one period later.
+  if (esp_clk_rtc_time() - lastPetUs >= 10000) {
+    petSleepWatchdog(lastPetUs);
+  }
+  startMainBoardWatchdog();
+}
+
 bool fanDutyTimerWakeContinueSleep() {
   if (!rtcFanScheduleValid) {
     return false;
@@ -12125,129 +12471,183 @@ bool fanDutyTimerWakeContinueSleep() {
 
 void releaseFanPinsFromDeepSleepHold() {
   gpio_deep_sleep_hold_dis();
-  gpio_hold_dis((gpio_num_t)sealerFanPwr);
-  gpio_hold_dis((gpio_num_t)sealerFanReverse);
-  gpio_hold_dis((gpio_num_t)sealerFanPWM);
+  if (!boardPins->gpio4IsHeaterFault) {
+    gpio_hold_dis((gpio_num_t)boardPins->gpio4);
+  }
+  gpio_hold_dis((gpio_num_t)boardPins->fanDir);
+  gpio_hold_dis((gpio_num_t)boardPins->fanPwm);
   gpio_hold_dis((gpio_num_t)auxFanPin);
 }
 
-void setFanSpeed(int speed) {
-  if (speed > 0) {
-    lastFanState = 1;
-    digitalWrite(sealerFanPwr, HIGH);
-    digitalWrite(sealerFanReverse, LOW);   // Forward
-    ledcWrite(sealerFanPWM, 255);          // 100% duty
-  } else if (speed < 0) {
+void setVacuumFanSpeed(int speed) {
+  const bool drivePower = !boardPins->gpio4IsHeaterFault;
+  const int duty = (speed != 0) ? 255 : 0;
+  if (speed < 0) {
     lastFanState = -1;
-    digitalWrite(sealerFanPwr, HIGH);
-    digitalWrite(sealerFanReverse, HIGH);  // Reverse
-    ledcWrite(sealerFanPWM, 255);          // 100% duty
+    digitalWrite(boardPins->fanDir, HIGH);
+  } else if (speed > 0) {
+    lastFanState = 1;
+    digitalWrite(boardPins->fanDir, LOW);
   } else {
     lastFanState = 0;
-    digitalWrite(sealerFanPwr, LOW);
-    ledcWrite(sealerFanPWM, 0);
-    digitalWrite(sealerFanReverse, LOW);   // Forward
+    digitalWrite(boardPins->fanDir, LOW);
   }
+  if (drivePower) {
+    digitalWrite(boardPins->gpio4, speed != 0 ? HIGH : LOW);
+  }
+  ledcWrite(boardPins->fanPwm, duty);
 }
 
-bool getM3Fault() {
+bool getVacuumFanFault() {
   return false;  // PWM fan has no fault pin
 }
 
-void clearM1JamReverseState() {
-  m1JamReverseActive = false;
-  m1JamReverseStartMs = 0;
-  m1JamReverseSpeed = 0;
-  m1OpenStallHighSinceMs = 0;
+void clearMechanismMotorJamReverseState() {
+  mechanismMotorJamReverseActive = false;
+  mechanismMotorJamReverseStartMs = 0;
+  mechanismMotorJamReverseSpeed = 0;
+  mechanismMotorOpenStallHighSinceMs = 0;
 }
 
-bool isM1OpenStallDetected(unsigned long motionStartMs) {
+bool isMechanismMotorOpenStallDetected(unsigned long motionStartMs) {
   unsigned long now = millis();
   if (digitalRead(microswitchOpenPin) == LOW) {
-    m1OpenStallHighSinceMs = 0;
+    mechanismMotorOpenStallHighSinceMs = 0;
     return false;
   }
-  if ((now - motionStartMs) < M1_OPEN_STALL_INRUSH_MS) {
-    m1OpenStallHighSinceMs = 0;
+  if ((now - motionStartMs) < MECHANISM_MOTOR_OPEN_STALL_INRUSH_MS) {
+    mechanismMotorOpenStallHighSinceMs = 0;
     return false;
   }
-  if (readM1Current() > M1_STALL_CURRENT_A) {
-    if (m1OpenStallHighSinceMs == 0) {
-      m1OpenStallHighSinceMs = now;
-    } else if ((now - m1OpenStallHighSinceMs) >= M1_OPEN_STALL_DEBOUNCE_MS) {
+  if (readMechanismMotorCurrent() > MECHANISM_MOTOR_STALL_CURRENT_A) {
+    if (mechanismMotorOpenStallHighSinceMs == 0) {
+      mechanismMotorOpenStallHighSinceMs = now;
+    } else if ((now - mechanismMotorOpenStallHighSinceMs) >= MECHANISM_MOTOR_OPEN_STALL_DEBOUNCE_MS) {
       return true;
     }
   } else {
-    m1OpenStallHighSinceMs = 0;
+    mechanismMotorOpenStallHighSinceMs = 0;
   }
   return false;
 }
 
-void startM1JamReverse(int lastSpeed) {
-  if (m1JamReverseActive) {
+void startMechanismMotorJamReverse(int lastSpeed) {
+  if (mechanismMotorJamReverseActive) {
     return;
   }
   int reverseSpeed = (lastSpeed >= 0) ? -400 : 400;
-  float m1A = readM1Current();
+  float mechanismMotorA = readMechanismMotorCurrent();
   int openSw = (digitalRead(microswitchOpenPin) == LOW) ? 1 : 0;
   int closeSw = (digitalRead(microswitchClosePin) == LOW) ? 1 : 0;
 
-  motors.setM2Speed(0);
-  setFanSpeed(0);
-  m3ReverseActive = false;
-  motors.setM1Speed(reverseSpeed);
+  motors.setFeedMotorSpeed(0);
+  setVacuumFanSpeed(0);
+  vacuumFanReverseActive = false;
+  motors.setMechanismMotorSpeed(reverseSpeed);
   mechanismMotorRunning = true;
-  m1JamReverseActive = true;
-  m1JamReverseStartMs = millis();
-  m1JamReverseSpeed = reverseSpeed;
-  m1OpenStallHighSinceMs = 0;
+  mechanismMotorJamReverseActive = true;
+  mechanismMotorJamReverseStartMs = millis();
+  mechanismMotorJamReverseSpeed = reverseSpeed;
+  mechanismMotorOpenStallHighSinceMs = 0;
 
-  SerialBLE_print("M1 jam reverse start last=");
+  SerialBLE_print("Mechanism motor jam reverse start last=");
   SerialBLE_print(lastSpeed);
   SerialBLE_print(" reverse=");
   SerialBLE_print(reverseSpeed);
-  SerialBLE_print(" m1A=");
-  SerialBLE_print(m1A);
+  SerialBLE_print(" mechanismMotorA=");
+  SerialBLE_print(mechanismMotorA);
   SerialBLE_print(" open_sw=");
   SerialBLE_print(openSw);
   SerialBLE_print(" close_sw=");
   SerialBLE_println(closeSw);
 }
 
-static void finishM1JamReverse() {
-  motors.setM1Speed(0);
+static void finishMechanismMotorJamReverse() {
+  motors.setMechanismMotorSpeed(0);
   mechanismMotorRunning = false;
   bool doAbort = (ERROR_CODE == 0);
-  clearM1JamReverseState();
+  clearMechanismMotorJamReverseState();
   if (doAbort) {
-    SerialBLE_println("M1 jam reverse complete");
+    SerialBLE_println("Mechanism motor jam reverse complete");
     ERROR_CODE = 1;
     stopEverything();
     LEDErrorCode(ERROR_CODE);
   }
 }
 
-void updateM1JamReverse() {
-  if (!m1JamReverseActive) {
+void updateMechanismMotorJamReverse() {
+  if (!mechanismMotorJamReverseActive) {
     return;
   }
   bool hitOpposite = false;
-  if (m1JamReverseSpeed < 0) {
+  if (mechanismMotorJamReverseSpeed < 0) {
     hitOpposite = (digitalRead(microswitchOpenPin) == LOW);
   } else {
     hitOpposite = (digitalRead(microswitchClosePin) == LOW);
   }
-  if (hitOpposite || (millis() - m1JamReverseStartMs >= M1_JAM_REVERSE_MS)) {
+  if (hitOpposite || (millis() - mechanismMotorJamReverseStartMs >= MECHANISM_MOTOR_JAM_REVERSE_MS)) {
     if (hitOpposite) {
-      SerialBLE_println("M1 jam reverse stopped at opposite endstop");
+      SerialBLE_println("Mechanism motor jam reverse stopped at opposite endstop");
     }
-    finishM1JamReverse();
+    finishMechanismMotorJamReverse();
   }
 }
 
+void clearCase5JamReopenState() {
+  case5JamReopenActive = false;
+  case5JamReopenStartMs = 0;
+  mechanismMotorOpenStallHighSinceMs = 0;
+}
+
+void startCase5JamReopen() {
+  if (case5JamReopenActive) {
+    return;
+  }
+  motors.setFeedMotorSpeed(0);
+  setVacuumFanSpeed(0);
+  vacuumFanReverseActive = false;
+  motors.setMechanismMotorSpeed(-400);
+  mechanismMotorRunning = true;
+  case5JamReopenActive = true;
+  case5JamReopenStartMs = millis();
+  mechanismMotorOpenStallHighSinceMs = 0;
+  SerialBLE_println("Case 5 jam reopen start");
+}
+
+static void finishCase5JamReopenAtOpen() {
+  motors.setMechanismMotorSpeed(0);
+  mechanismMotorRunning = false;
+  clearCase5JamReopenState();
+  if (ERROR_CODE == 0) {
+    SerialBLE_println("Case 5 jam reopen reached open switch");
+    ERROR_CODE = 1;
+    stopEverything();
+    LEDErrorCode(ERROR_CODE);
+  }
+}
+
+void updateCase5JamReopen() {
+  if (!case5JamReopenActive) {
+    return;
+  }
+  if (digitalRead(microswitchOpenPin) == LOW) {
+    finishCase5JamReopenAtOpen();
+    return;
+  }
+  bool stalled = isMechanismMotorOpenStallDetected(case5JamReopenStartMs);
+  bool timedOut = (millis() - case5JamReopenStartMs > maxOpeningTimeMs());
+  if (!stalled && !timedOut) {
+    return;
+  }
+  SerialBLE_println(stalled ? "Case 5 jam reopen stall — backing up"
+                            : "Case 5 jam reopen timeout — backing up");
+  clearCase5JamReopenState();
+  startMechanismMotorJamReverse(-400);
+}
+
 // Current monitoring function
-float readM1Current() {
-  int analogValue = analogRead(m1CurrentPin);
+float readMechanismMotorCurrent() {
+  int analogValue = analogRead(mechanismMotorCurrentPin);
 
   // Convert ADC reading to voltage (0-3.3V)
   float voltage = analogValue * (3.3 / 4095.0);
@@ -12273,42 +12673,42 @@ float readHeaterCurrent() {
   // Based on INA169 circuit: Current = (Voltage - 0.5) / (0.1 * Rshunt)
   // Rshunt = 200mΩ, so Current = (Voltage - 0.5) / 0.02
   // Assuming 0.5V offset and 0.1V/A sensitivity
-  float current = (voltage) / 2.0; //(no offset observed, similar to M1 current)
+  float current = (voltage) / 2.0; //(no offset observed, similar to mechanism motor current)
   
   SerialBLE_print("Heater current:");
   SerialBLE_println(current);
   return current;
 }
 
-static void logM1FaultObservedEvent(const char* event, int m1NfaultRaw, float m1A, unsigned suppressedHeld) {
+static void logMechanismMotorFaultObservedEvent(const char* event, int mechanismMotorNfaultRaw, float mechanismMotorA, unsigned suppressedHeld) {
   char msg[160];
   if (motorHomingActive) {
-    snprintf(msg, sizeof(msg), "%s M1NFAULT=%d m1A=%.2f homing=%s",
-             event, m1NfaultRaw, m1A, motorHomingPhaseName(motorHomingPhase));
+    snprintf(msg, sizeof(msg), "%s MechanismMotorNFAULT=%d mechanismMotorA=%.2f homing=%s",
+             event, mechanismMotorNfaultRaw, mechanismMotorA, motorHomingPhaseName(motorHomingPhase));
   } else if (suppressedHeld > 0) {
-    snprintf(msg, sizeof(msg), "%s M1NFAULT=%d m1A=%.2f suppressed=%u",
-             event, m1NfaultRaw, m1A, suppressedHeld);
+    snprintf(msg, sizeof(msg), "%s MechanismMotorNFAULT=%d mechanismMotorA=%.2f suppressed=%u",
+             event, mechanismMotorNfaultRaw, mechanismMotorA, suppressedHeld);
   } else {
-    snprintf(msg, sizeof(msg), "%s M1NFAULT=%d m1A=%.2f",
-             event, m1NfaultRaw, m1A);
+    snprintf(msg, sizeof(msg), "%s MechanismMotorNFAULT=%d mechanismMotorA=%.2f",
+             event, mechanismMotorNfaultRaw, mechanismMotorA);
   }
   Serial.println(msg);
   SerialBLE_println(msg);
-  logError("m1_fault", 0, msg, true);
+  logError("mechanism_motor_fault", 0, msg, true);
 }
 
-void pollM1FaultLogOnly() {
+void pollMechanismMotorFaultLogOnly() {
   static unsigned long lastPollMs = 0;
   static uint8_t debounceCount = 0;
   static bool faultEpisodeActive = false;
   static unsigned long lastHeldLogMs = 0;
   static unsigned long suppressedHeldLogs = 0;
 
-  if (!isM1MotorActive()) {
+  if (!isMechanismMotorActive()) {
     if (faultEpisodeActive) {
-      int m1NfaultRaw = digitalRead(M1NFAULT_PIN);
-      float m1A = readM1Current();
-      logM1FaultObservedEvent("nfault_cleared", m1NfaultRaw, m1A, 0);
+      int mechanismMotorNfaultRaw = digitalRead(boardPins->m1Fault);
+      float mechanismMotorA = readMechanismMotorCurrent();
+      logMechanismMotorFaultObservedEvent("nfault_cleared", mechanismMotorNfaultRaw, mechanismMotorA, 0);
       faultEpisodeActive = false;
     }
     debounceCount = 0;
@@ -12318,26 +12718,26 @@ void pollM1FaultLogOnly() {
   }
 
   unsigned long now = millis();
-  if (lastPollMs != 0 && (now - lastPollMs) < M1_FAULT_POLL_INTERVAL_MS) {
+  if (lastPollMs != 0 && (now - lastPollMs) < MECHANISM_MOTOR_FAULT_POLL_INTERVAL_MS) {
     return;
   }
   lastPollMs = now;
 
-  int m1NfaultRaw = digitalRead(M1NFAULT_PIN);
-  float m1A = readM1Current();
+  int mechanismMotorNfaultRaw = digitalRead(boardPins->m1Fault);
+  float mechanismMotorA = readMechanismMotorCurrent();
 
-  if (getM1Fault()) {
-    if (debounceCount < M1_FAULT_DEBOUNCE_SAMPLES) {
+  if (getMechanismMotorFault()) {
+    if (debounceCount < MECHANISM_MOTOR_FAULT_DEBOUNCE_SAMPLES) {
       debounceCount++;
     }
-    if (debounceCount >= M1_FAULT_DEBOUNCE_SAMPLES) {
+    if (debounceCount >= MECHANISM_MOTOR_FAULT_DEBOUNCE_SAMPLES) {
       if (!faultEpisodeActive) {
-        logM1FaultObservedEvent("nfault_asserted", m1NfaultRaw, m1A, 0);
+        logMechanismMotorFaultObservedEvent("nfault_asserted", mechanismMotorNfaultRaw, mechanismMotorA, 0);
         faultEpisodeActive = true;
         lastHeldLogMs = now;
         suppressedHeldLogs = 0;
-      } else if (lastHeldLogMs == 0 || (now - lastHeldLogMs >= M1_FAULT_HELD_LOG_MS)) {
-        logM1FaultObservedEvent("nfault_held", m1NfaultRaw, m1A, suppressedHeldLogs);
+      } else if (lastHeldLogMs == 0 || (now - lastHeldLogMs >= MECHANISM_MOTOR_FAULT_HELD_LOG_MS)) {
+        logMechanismMotorFaultObservedEvent("nfault_held", mechanismMotorNfaultRaw, mechanismMotorA, suppressedHeldLogs);
         lastHeldLogMs = now;
         suppressedHeldLogs = 0;
       } else {
@@ -12346,7 +12746,7 @@ void pollM1FaultLogOnly() {
     }
   } else {
     if (faultEpisodeActive) {
-      logM1FaultObservedEvent("nfault_cleared", m1NfaultRaw, m1A, 0);
+      logMechanismMotorFaultObservedEvent("nfault_cleared", mechanismMotorNfaultRaw, mechanismMotorA, 0);
       faultEpisodeActive = false;
     }
     debounceCount = 0;
@@ -12355,48 +12755,48 @@ void pollM1FaultLogOnly() {
   }
 }
 
-// Enhanced motor fault checking for all 3 motors
+// Fault checking for the mechanism motor, feed motor, and vacuum fan
 void logMotorFaultDebug(const char* context) {
-  int m1NfaultRaw = digitalRead(M1NFAULT_PIN);
-  int m2NfaultRaw = digitalRead(M2NFAULT_PIN);
-  bool m1Fault = getM1Fault();
-  bool m2Fault = getM2Fault();
-  bool m12Fault = m1Fault || m2Fault;
+  int mechanismMotorNfaultRaw = digitalRead(boardPins->m1Fault);
+  int feedMotorNfaultRaw = digitalRead(boardPins->m2Fault);
+  bool mechanismMotorFault = getMechanismMotorFault();
+  bool feedMotorFault = getFeedMotorFault();
+  bool mechanismAndFeedFault = mechanismMotorFault || feedMotorFault;
 
   String message = "Motor Fault Debug [";
   message += context;
   message += "]: getFault=";
-  message += (m12Fault ? "1" : "0");
-  message += ", M1Fault=";
-  message += (m1Fault ? "1" : "0");
-  message += ", M2Fault=";
-  message += (m2Fault ? "1" : "0");
-  message += ", M1NFAULT=";
-  message += String(m1NfaultRaw);
-  message += ", M2NFAULT=";
-  message += String(m2NfaultRaw);
+  message += (mechanismAndFeedFault ? "1" : "0");
+  message += ", MechanismMotorFault=";
+  message += (mechanismMotorFault ? "1" : "0");
+  message += ", FeedMotorFault=";
+  message += (feedMotorFault ? "1" : "0");
+  message += ", MechanismMotorNFAULT=";
+  message += String(mechanismMotorNfaultRaw);
+  message += ", FeedMotorNFAULT=";
+  message += String(feedMotorNfaultRaw);
 
   SerialBLE_println(message);
 }
 
 String buildMotorFaultStatusSnapshot() {
-  bool m1FaultNow = getM1Fault();
-  bool m2FaultNow = getM2Fault();
-  bool m12FaultNow = m1FaultNow || m2FaultNow;
-  int m1NfaultRaw = digitalRead(M1NFAULT_PIN);
-  int m2NfaultRaw = digitalRead(M2NFAULT_PIN);
+  bool mechanismMotorFaultNow = getMechanismMotorFault();
+  bool feedMotorFaultNow = getFeedMotorFault();
+  bool mechanismAndFeedFaultNow = mechanismMotorFaultNow || feedMotorFaultNow;
+  int mechanismMotorNfaultRaw = digitalRead(boardPins->m1Fault);
+  int feedMotorNfaultRaw = digitalRead(boardPins->m2Fault);
 
-  return "M12FaultNow:" + String(m12FaultNow ? 1 : 0) +
-         ", M1FaultNow:" + String(m1FaultNow ? 1 : 0) +
-         ", M2FaultNow:" + String(m2FaultNow ? 1 : 0) +
-         ", M1NFAULT:" + String(m1NfaultRaw) +
-         ", M2NFAULT:" + String(m2NfaultRaw) +
-         ", IgnoreM12:" + String(ignoreM12Faults ? 1 : 0) +
-         ", IgnoredM12Ever:" + String(hasIgnoredM12Fault ? 1 : 0) +
-         ", IgnoredM12Count:" + String(ignoredM12FaultCount) +
-         ", LastIgnoredMs:" + String(lastIgnoredM12FaultMillis) +
-         ", M12RecovOk:" + String(m12RecoverySuccessCount) +
-         ", M12RecovFail:" + String(m12RecoveryFailureCount);
+  return "MechanismAndFeedFaultNow:" + String(mechanismAndFeedFaultNow ? 1 : 0) +
+         ", MechanismMotorFaultNow:" + String(mechanismMotorFaultNow ? 1 : 0) +
+         ", FeedMotorFaultNow:" + String(feedMotorFaultNow ? 1 : 0) +
+         ", MechanismMotorNFAULT:" + String(mechanismMotorNfaultRaw) +
+         ", FeedMotorNFAULT:" + String(feedMotorNfaultRaw) +
+         ", IgnoreMechanismAndFeed:" + String(ignoreMechanismAndFeedFaults ? 1 : 0) +
+         ", IgnoredMechanismAndFeedEver:" + String(hasIgnoredMechanismAndFeedFault ? 1 : 0) +
+         ", IgnoredMechanismAndFeedCount:" + String(ignoredMechanismAndFeedFaultCount) +
+         ", LastIgnoredMs:" + String(lastIgnoredMechanismAndFeedFaultMillis) +
+         ", MechanismAndFeedRecovOk:" + String(mechanismAndFeedRecoverySuccessCount) +
+         ", MechanismAndFeedRecovFail:" + String(mechanismAndFeedRecoveryFailureCount);
 }
 
 void checkAllMotorFaults() {
@@ -12407,104 +12807,104 @@ void checkAllMotorFaults() {
   }
   lastCheck = millis();
   
-  if (getM12Fault() && ERROR_CODE == 0) {
+  if (getMechanismAndFeedFault() && ERROR_CODE == 0) {
     unsigned long now = millis();
-    hasIgnoredM12Fault = true;
-    ignoredM12FaultCount++;
-    lastIgnoredM12FaultMillis = now;
+    hasIgnoredMechanismAndFeedFault = true;
+    ignoredMechanismAndFeedFaultCount++;
+    lastIgnoredMechanismAndFeedFaultMillis = now;
 
-    bool shouldLogNow = (lastIgnoredM12FaultLogMillis == 0) ||
-                        (now - lastIgnoredM12FaultLogMillis >= M12_FAULT_LOG_THROTTLE_MS);
-    bool recoveryCooldownElapsed = (lastM12RecoveryCycleMillis == 0) ||
-                                   (now - lastM12RecoveryCycleMillis >= M12_FAULT_RECOVERY_COOLDOWN_MS);
+    bool shouldLogNow = (lastIgnoredMechanismAndFeedFaultLogMillis == 0) ||
+                        (now - lastIgnoredMechanismAndFeedFaultLogMillis >= MECHANISM_AND_FEED_FAULT_LOG_THROTTLE_MS);
+    bool recoveryCooldownElapsed = (lastMechanismAndFeedRecoveryCycleMillis == 0) ||
+                                   (now - lastMechanismAndFeedRecoveryCycleMillis >= MECHANISM_AND_FEED_FAULT_RECOVERY_COOLDOWN_MS);
     if (!recoveryCooldownElapsed) {
-      suppressedM12RecoveryCycles++;
+      suppressedMechanismAndFeedRecoveryCycles++;
       if (shouldLogNow) {
-        String cooldownMsg = "M1/M2 fault present, recovery cooldown active";
-        cooldownMsg += " count=" + String(ignoredM12FaultCount);
-        cooldownMsg += ", suppressedFaultLogs=" + String(suppressedIgnoredM12FaultLogs);
-        cooldownMsg += ", suppressedRecoveryCycles=" + String(suppressedM12RecoveryCycles);
+        String cooldownMsg = "Mechanism and feed motor fault present, recovery cooldown active";
+        cooldownMsg += " count=" + String(ignoredMechanismAndFeedFaultCount);
+        cooldownMsg += ", suppressedFaultLogs=" + String(suppressedIgnoredMechanismAndFeedFaultLogs);
+        cooldownMsg += ", suppressedRecoveryCycles=" + String(suppressedMechanismAndFeedRecoveryCycles);
         SerialBLE_println(cooldownMsg);
-        lastIgnoredM12FaultLogMillis = now;
-        suppressedIgnoredM12FaultLogs = 0;
-        suppressedM12RecoveryCycles = 0;
+        lastIgnoredMechanismAndFeedFaultLogMillis = now;
+        suppressedIgnoredMechanismAndFeedFaultLogs = 0;
+        suppressedMechanismAndFeedRecoveryCycles = 0;
       } else {
-        suppressedIgnoredM12FaultLogs++;
+        suppressedIgnoredMechanismAndFeedFaultLogs++;
       }
       return;
     }
 
-    lastM12RecoveryCycleMillis = now;
+    lastMechanismAndFeedRecoveryCycleMillis = now;
     if (shouldLogNow) {
       logMotorFaultDebug("checkAllMotorFaults tripped");
-      Serial.println("DEBUG: Motor 1 or 2 fault detected - checking motor state");
-      String startMsg = "M1/M2 fault detected, starting auto-recovery";
-      startMsg += " count=" + String(ignoredM12FaultCount);
-      if (suppressedIgnoredM12FaultLogs > 0 || suppressedM12RecoveryCycles > 0) {
-        startMsg += ", suppressedFaultLogs=" + String(suppressedIgnoredM12FaultLogs);
-        startMsg += ", suppressedRecoveryCycles=" + String(suppressedM12RecoveryCycles);
+      Serial.println("DEBUG: Mechanism or feed motor fault detected - checking motor state");
+      String startMsg = "Mechanism and feed motor fault detected, starting auto-recovery";
+      startMsg += " count=" + String(ignoredMechanismAndFeedFaultCount);
+      if (suppressedIgnoredMechanismAndFeedFaultLogs > 0 || suppressedMechanismAndFeedRecoveryCycles > 0) {
+        startMsg += ", suppressedFaultLogs=" + String(suppressedIgnoredMechanismAndFeedFaultLogs);
+        startMsg += ", suppressedRecoveryCycles=" + String(suppressedMechanismAndFeedRecoveryCycles);
       }
       SerialBLE_println(startMsg);
-      suppressedIgnoredM12FaultLogs = 0;
-      suppressedM12RecoveryCycles = 0;
+      suppressedIgnoredMechanismAndFeedFaultLogs = 0;
+      suppressedMechanismAndFeedRecoveryCycles = 0;
     } else {
-      suppressedIgnoredM12FaultLogs++;
+      suppressedIgnoredMechanismAndFeedFaultLogs++;
     }
 
-    // Keep mechanism safe while resetting the M1/M2 driver.
-    motors.setM1Speed(0);
-    motors.setM2Speed(0);
+    // Keep mechanism safe while resetting the mechanism and feed motor driver.
+    motors.setMechanismMotorSpeed(0);
+    motors.setFeedMotorSpeed(0);
 
     bool faultRecovered = false;
-    for (uint8_t attempt = 1; attempt <= M12_FAULT_RECOVERY_MAX_ATTEMPTS; ++attempt) {
+    for (uint8_t attempt = 1; attempt <= MECHANISM_AND_FEED_FAULT_RECOVERY_MAX_ATTEMPTS; ++attempt) {
       if (shouldLogNow) {
-        String attemptMsg = "M1/M2 auto-recovery attempt " + String(attempt) + "/" + String(M12_FAULT_RECOVERY_MAX_ATTEMPTS);
+        String attemptMsg = "Mechanism and feed motor auto-recovery attempt " + String(attempt) + "/" + String(MECHANISM_AND_FEED_FAULT_RECOVERY_MAX_ATTEMPTS);
         SerialBLE_println(attemptMsg);
       }
-      disableM12Drivers();
-      delay(M12_FAULT_RECOVERY_DISABLE_MS);
-      enableM12Drivers();
-      delay(M12_FAULT_RECOVERY_SETTLE_MS);
+      disableMechanismAndFeedDrivers();
+      delay(MECHANISM_AND_FEED_FAULT_RECOVERY_DISABLE_MS);
+      enableMechanismAndFeedDrivers();
+      delay(MECHANISM_AND_FEED_FAULT_RECOVERY_SETTLE_MS);
 
-      if (!getM12Fault()) {
+      if (!getMechanismAndFeedFault()) {
         faultRecovered = true;
         if (shouldLogNow) {
-          String recoveredMsg = "M1/M2 fault recovered on attempt " + String(attempt);
-          recoveredMsg += ", totalRecovered=" + String(m12RecoverySuccessCount + 1);
+          String recoveredMsg = "Mechanism and feed motor fault recovered on attempt " + String(attempt);
+          recoveredMsg += ", totalRecovered=" + String(mechanismAndFeedRecoverySuccessCount + 1);
           SerialBLE_println(recoveredMsg);
-          lastIgnoredM12FaultLogMillis = millis();
+          lastIgnoredMechanismAndFeedFaultLogMillis = millis();
         }
         break;
       }
     }
 
     if (faultRecovered) {
-      m12RecoverySuccessCount++;
+      mechanismAndFeedRecoverySuccessCount++;
       return;
     }
 
-    m12RecoveryFailureCount++;
-    if (ignoreM12Faults && !latchM12FaultAfterRecoveryFailure) {
+    mechanismAndFeedRecoveryFailureCount++;
+    if (ignoreMechanismAndFeedFaults && !latchMechanismAndFeedFaultAfterRecoveryFailure) {
       if (shouldLogNow) {
-        String failedMsg = "M1/M2 fault persists after recovery attempts; continuing log-only";
-        failedMsg += " failures=" + String(m12RecoveryFailureCount);
+        String failedMsg = "Mechanism and feed motor fault persists after recovery attempts; continuing log-only";
+        failedMsg += " failures=" + String(mechanismAndFeedRecoveryFailureCount);
         SerialBLE_println(failedMsg);
-        lastIgnoredM12FaultLogMillis = millis();
+        lastIgnoredMechanismAndFeedFaultLogMillis = millis();
       } else {
-        suppressedIgnoredM12FaultLogs++;
+        suppressedIgnoredMechanismAndFeedFaultLogs++;
       }
       return;
     }
 
-    SerialBLE_println("Motor 1 or 2 Fault Detected! Auto-recovery failed, latching ERROR_CODE=4");
+    SerialBLE_println("Mechanism or feed motor fault detected! Auto-recovery failed, latching ERROR_CODE=4");
     ERROR_CODE = 4;
     stopEverything();
     LEDErrorCode(ERROR_CODE);
   }
   
-  if (getM3Fault() && ERROR_CODE == 0) {
-    Serial.println("DEBUG: Motor 3 fault detected - checking motor state");
-    SerialBLE_println("Motor 3 Fault Detected!");
+  if (getVacuumFanFault() && ERROR_CODE == 0) {
+    Serial.println("DEBUG: Vacuum fan fault detected - checking motor state");
+    SerialBLE_println("Vacuum fan fault detected!");
     ERROR_CODE = 4;
     stopEverything();
     LEDErrorCode(ERROR_CODE);

@@ -16,6 +16,7 @@
 #include <esp_sleep.h>    // Include for deep sleep and wake
 #include <driver/rtc_io.h> // RTC GPIO for wake pin pull-up in deep sleep
 #include <driver/gpio.h>   // GPIO hold during deep sleep (fan PWM pin)
+#include <esp_rtc_time.h>
 #include <esp_task_wdt.h>
 #include <mbedtls/md5.h> // Include for MD5 validation
 #include <mbedtls/base64.h>
@@ -23,8 +24,10 @@
 #include <esp_core_dump.h>
 #include <esp_partition.h>
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 #include "ota_diag_types.h"
+#include "battery_ntc_table.h"
 #define LED_PHASE_COUNT 5
 
 // Error log (SPIFFS, bounded, BLE-retrievable)
@@ -66,22 +69,40 @@ const int heaterCurrentPin = 12; // GPIO12 (HS_OUT) - Heater current sense outpu
 // Battery voltage monitoring
 const int batteryVoltagePin = 10;  // GPIO10 (VMON) - Battery voltage monitoring
 const int batteryTempPin = 5;      // GPIO5 (B_TEMP) - Battery temperature monitoring
+// Fixed leg of the B_TEMP divider. No schematic is in the repo; this is the
+// 10 kΩ already used by the previous beta conversion.
+// Formula below treats the NTC as the upper leg: 3.3V -> NTC -> GPIO5 -> 10k -> GND.
+constexpr float kBatteryTempFixedOhms = 10000.0f;
+constexpr int kBatteryTempAdcSamples = 8;
 // ESP32-S3 ADC: trimmed mean of oneshots; drop outliers then average
 const int ADC_AVG_SAMPLES = 32;
 const int ADC_AVG_TRIM = 2;
+// analogReadMilliVolts() returns 0 on calibrated oneshot failure; >TRIM fails the batch
+constexpr int BATT_ADC_READ_ATTEMPTS = 3;
+constexpr unsigned long BATT_ADC_RETRY_DELAY_MS = 5UL;
+constexpr unsigned long BATT_ADC_FAIL_LOG_INTERVAL_MS = 1000UL;
+
+struct BatteryVoltageSample {
+  float voltage;
+  float adc;
+  float mvCal;
+  int failedMvReads;
+  bool valid;
+};
 // Quadratic fit: V_batt from eFuse-calibrated VMON mV (analogReadMilliVolts)
 constexpr float kBattMvCalA = 0.000009091f;
 constexpr float kBattMvCalB = -0.019148f;
 constexpr float kBattMvCalC = 17.397361f;
-// Full-anchor ratchet (learned vFullMv in VMON_CAL mV); seed is BLE/material param
+// Full-anchor ratchet (learned vFullMv in VMON_CAL mV); seed is BLE/material param.
+// A stable charging window stores the window mean plus LEARN_ANCHOR_PAD_MV (upward only).
 constexpr float kVFullMvSeed = 1550.0f;
 constexpr float VFULL_MV_MIN = 1500.0f;
 constexpr float VFULL_MV_HARD_MAX = 2200.0f;  // seed write sanity only; learned value has no soft max
-constexpr float FULL_SLOW_STEP_MV = 3.0f;  // sole upward step rate (charge-gated)
 constexpr unsigned long FULL_POST_LOAD_SETTLE_MS = 60000UL;
 constexpr int BATT_FULL_LEARN_WINDOW = 6;
-constexpr float LEARN_STDEV_MAX_MV = 1.0f;  // reject jagged windows; candidate is mean
+constexpr float LEARN_STDEV_MAX_MV = 1.0f;  // reject jagged windows; compare the mean
 constexpr float LEARN_MIN_DELTA_MV = 0.1f;  // ignore sub-0.1 mV float noise raises
+constexpr float LEARN_ANCHOR_PAD_MV = 1.5f;  // stored above the mean so noise stays under 12.6 V
 
 // Custom I2C instance
 TwoWire myI2C = TwoWire(0);
@@ -93,6 +114,7 @@ unsigned long lastMcpUnavailableLogMillis = 0;
 const unsigned long MCP_UNAVAILABLE_LOG_INTERVAL_MS = 5000;
 
 int lastFanState = 0;  // 0=off, 1=forward, -1=reverse (for error log context)
+int lastAuxFanLevel = -1;  // -1 unknown, HIGH/LOW last driven on auxFanPin
 bool errorLogInitialized = false;
 
 #define SERVICE_UUID "5636340f-afc7-47b1-b0a8-15bc9d7d29a5"
@@ -118,6 +140,7 @@ BLECharacteristic * update_characteristic;
 BLEServer * blue_server;
 BLEService * update_service;
 bool is_device_connected, old_device_connect = false;
+volatile bool pendingIdleLedClear = false;
 bool serial_streaming_enabled = false;
 
 // Trust handshake state (BLE_APP_MIGRATION_SPEC, BLE_HANDSHAKE_INTERFACE_SPEC)
@@ -202,9 +225,11 @@ struct ParamEepromSnapshot {
 #define BATT_FULL_LEARN_SCHEMA_ADDR (BATT_FULL_LEARN_MAGIC_ADDR + sizeof(uint16_t))
 #define BATT_FULL_LEARN_VFULL_ADDR (BATT_FULL_LEARN_SCHEMA_ADDR + sizeof(uint16_t))
 
-// Hardware matrix persistence (NVS)
+// Hardware matrix persistence (SPIFFS; NVS kept only for one-time migrate)
 #define HW_MATRIX_MAGIC 0x484D4154UL  // "HMAT"
 #define HW_MATRIX_SCHEMA_VERSION 1
+#define HW_MATRIX_ACTIVE_FILE "/hw_matrix_active.bin"
+#define HW_MATRIX_LAST_GOOD_FILE "/hw_matrix_lkg.bin"
 #define HW_COMPONENT_VERSION_LEN 24
 #define HW_COMPONENT_DESC_LEN 96
 #define HW_COMPONENT_DATE_LEN 11  // YYYY-MM-DD + '\0'
@@ -242,17 +267,20 @@ enum HardwareComponentId {
   HW_COMPONENT_COUNT
 };
 
-// Production: 0 = use hardware matrix (CONTROL_PANEL 5/6). Dev: pass -DCONTROL_PANEL_PINOUT_OVERRIDE=6 at build.
+// Production: 0 = use hardware matrix (CONTROL_PANEL 2.0/2.2). Dev: pass -DCONTROL_PANEL_PINOUT_OVERRIDE=22 at build.
 #ifndef CONTROL_PANEL_PINOUT_OVERRIDE
 #define CONTROL_PANEL_PINOUT_OVERRIDE 0
 #endif
 
 enum ControlPanelPinout : uint8_t {
-  CP_PINOUT_V5_LEGACY = 5,
+  CP_PINOUT_V2_0 = 20,
+  CP_PINOUT_V2_2 = 22,
   CP_PINOUT_V6 = 6
 };
 
-const int CP_V5_BTN2_MCP = 15;
+const int CP_V2_0_BTN2_MCP = 15;
+const int CP_V2_2_BTN1_MCP = 7;
+const int CP_V2_2_BTN2_MCP = 15;
 const int CP_V6_BTN1_MCP = 6;
 const int CP_V6_BTN2_MCP = 14;
 
@@ -301,14 +329,14 @@ struct HWCFGConfigStore {
 #  if __has_include("software_version_build.h")
 #    include "software_version_build.h"
 #  else
-const char* SOFTWARE_VERSION_NUMBER = "4.2.6";
-const char* FACTORY_SOFTWARE_DATE = "2026-06-18";
-const char* SOFTWARE_BUILD_DATE = "2026-07-14";  // YYYY-MM-DD — update with each build
+const char* SOFTWARE_VERSION_NUMBER = "4.3.3.1";
+const char* FACTORY_SOFTWARE_DATE = "2026-11-05";
+const char* SOFTWARE_BUILD_DATE = "2026-11-06";  // YYYY-MM-DD — update with each build
 #  endif
 #else
-const char* SOFTWARE_VERSION_NUMBER = "4.2.6";
-const char* FACTORY_SOFTWARE_DATE = "2026-06-18";
-const char* SOFTWARE_BUILD_DATE = "2026-07-14";  // YYYY-MM-DD — update with each build
+const char* SOFTWARE_VERSION_NUMBER = "4.3.3.1";
+const char* FACTORY_SOFTWARE_DATE = "2026-11-05";
+const char* SOFTWARE_BUILD_DATE = "2026-11-06";  // YYYY-MM-DD — update with each build
 #endif
 
 // Forward declarations
@@ -339,6 +367,9 @@ void initializeHardwareVersion();
 VersionInfo readHardwareVersion();
 void writeHardwareVersion(uint16_t version, const char* description);
 bool initializeHardwareMatrix();
+bool loadHardwareMatrixBlobFromNvs(const char* key, HardwareMatrix& outMatrix);
+bool loadHardwareMatrixBlobFromSpiffs(const char* path, HardwareMatrix& outMatrix);
+bool saveHardwareMatrixBlob(const HardwareMatrix& matrix, bool updateLastKnownGood);
 String getVersionString();
 String getHardwareComponentsListString();
 String getHardwareComponentString(HardwareComponentId componentId);
@@ -351,6 +382,7 @@ int getLedPin(int uiIndex);
 void logControlPanelPinout();
 bool readControlPanelButton1();
 bool readControlPanelButton2();
+void pollUsbTestCommands();
 bool readControlPanelWakeLine();
 bool readFlushCancelInput(bool button1Pressed, bool button2Pressed);
 bool lookupHardwareComponentId(const String& componentName, HardwareComponentId& outId);
@@ -375,8 +407,18 @@ void setFlushStep(int newStep, bool logTransition = true);
 String readLogChunk(size_t offset);
 float readBatteryVoltage();
 float readBatteryVoltageQuiet();
+bool sampleBatteryVoltage(BatteryVoltageSample* out);
 float sampleBatteryVoltage(float* outAdc, float* outMvCal);
 float readHeaterCurrentQuiet();
+struct BatteryTempSample {
+  int adc;
+  float voltage;
+  float resistanceOhms;
+  float tempC;
+  bool valid;
+  const char* error;
+};
+bool sampleBatteryTemperature(BatteryTempSample* out);
 float readBatteryTemperatureQuiet();
 bool measureBatteryUnderLoad(float* vIdle, float* vLoad, int testDuty, uint16_t settleMs, const char* testTag = nullptr);
 int getHeaterPwmCapForVoltage(float batteryV);
@@ -404,6 +446,7 @@ void updateChargingLedFlash();
 void renderBatteryLevelLeds(int chargeLevel);
 void showBatteryLevelFeedback(int chargeLevel, bool enterDisplayMode);
 void logPowerTestEvent(const char* phase, const char* msg, bool includeContext = false, bool persist = true);
+void logFlushAbortedBatteryAdc(const char* tag);
 void latchLowBatteryStop(const char* reason);
 bool isM1MotorActive();
 bool shouldSkipBootHeaterTest(const char** skipReason);
@@ -422,6 +465,10 @@ void resetMotorHomingRetryState(const char* reason);
 bool canStartDeferredHomingRetry();
 void recordMotorHomingFailure(uint8_t phase, unsigned long elapsedMs, int openSw, int closeSw, int m1Nfault);
 void abortMotorHomingOnTimeout(uint8_t phase);
+void startM1JamReverse(int lastSpeed);
+void updateM1JamReverse();
+void clearM1JamReverseState();
+bool isM1OpenStallDetected(unsigned long motionStartMs);
 float readTemperature();
 float readM1Current();
 float readHeaterCurrent();
@@ -503,6 +550,7 @@ void initTaskWatchdog();
 void disableTaskWatchdog();
 void reinitTaskWatchdog();
 void ensureTaskWatchdogForFlush();
+bool isTaskWatchdogHealthy();
 const char* getTaskWatchdogStatusString();
 void feedTaskWatchdog();
 void wdtCheckpoint();
@@ -523,6 +571,14 @@ void updateHeaterPID();
 void heaterOff();
 void prepareFanPinsForDeepSleep();
 void releaseFanPinsFromDeepSleepHold();
+void loadFanDutySetting();
+bool setFanDutyFromCommand(uint8_t percent);
+String buildFanDutyStatusMessage();
+void serviceFanDutySchedule();
+void beginFanDutyAfterFlush();
+void noteFlushEndedForFanDuty(bool completed);
+bool fanDutyTimerWakeContinueSleep();
+void enableDeepSleepWakeSources();
 void initHeaterPidController();
 void initCorePlatformServices();
 void LEDErrorCode(int errorCode);
@@ -538,7 +594,8 @@ void completeCancelRecoveryReady();
 void beginCancelRecoveryHoming();
 bool abortFlushForCancel();
 void abortFlushPreflight(bool showErrorLed);
-bool isDeviceIdleForDualButton();
+bool flushOwnsControlPanelLeds();
+void clearControlPanelLedsIfIdle();
 bool acceptFlushCancel(bool button1Pressed, bool button2Pressed);
 void maintainCancelRecoveryLeds();
 
@@ -547,11 +604,12 @@ void maintainCancelRecoveryLeds();
 #define SerialBLE_println(x) do { Serial.println(x); if(serial_streaming_enabled) sendSerialToBLEImpl(String(x) + "\n"); } while(0)
 #define SerialBLE_println_empty() do { Serial.println(); if(serial_streaming_enabled) sendSerialToBLEImpl("\n"); } while(0)
 
-// LED pins (UI index 0-13 -> MCP pin; v6 uses 15/7 at indices 3/5 instead of v5's 14/6)
-static const int ledPinsV5[] = {1, 9, 13, 14, 10, 6, 11, 12, 8, 0, 2, 3, 4, 5};
+// LED pins (UI index 0-13 -> MCP pin; dormant v6 uses 15/7 at indices 3/5 instead of v2.0's 14/6)
+static const int ledPinsV2_0[] = {1, 9, 13, 14, 10, 6, 11, 12, 8, 0, 2, 3, 4, 5};
 static const int ledPinsV6[] = {1, 9, 13, 15, 10, 7, 11, 12, 8, 0, 2, 3, 4, 5};
 const int totalLeds = 14;
 int ledIndex = 0;
+uint16_t controlPanelLedShadow = 0;
 bool clockwise = true; // Direction flag for LED cycling
 const float HARDWARE_DISCONNECT_RESISTANCE_OHMS = 100000.0;
 const float THERMISTOR_VOLTAGE_GUARD_V = 0.01;
@@ -577,6 +635,14 @@ const unsigned long BLE_STATUS_LOG_INTERVAL_MS = 2000;  // 2s status log cadence
 const unsigned long M1_CURRENT_LOG_INTERVAL_MS = 3000;  // 3s max-current log window
 unsigned long m1CurrentLogWindowStartMillis = 0;
 float m1CurrentMaxInWindow = 0.0;
+const float M1_STALL_CURRENT_A = 0.5f;
+const unsigned long M1_JAM_REVERSE_MS = 2000;
+const unsigned long M1_OPEN_STALL_INRUSH_MS = 300;
+const unsigned long M1_OPEN_STALL_DEBOUNCE_MS = 150;
+bool m1JamReverseActive = false;
+unsigned long m1JamReverseStartMs = 0;
+int m1JamReverseSpeed = 0;
+unsigned long m1OpenStallHighSinceMs = 0;
 bool heaterOutputOn = false;  // Physical heater output state (independent from heater phase state)
 unsigned long maxHeaterWallTimeMs = 0;  // Computed once at flush start (case 0) and reused for that cycle
 
@@ -718,6 +784,7 @@ unsigned long batteryDisplayStartTime = 0;
 bool button1DisconnectAlertedForCurrentPress = false;
 bool button2DisconnectAlertedForCurrentPress = false;
 bool flushCancelArmed = false;
+uint8_t flushCancelConfirmSamples = 0;
 const int MANUAL_FEED_FULL_SPEED = -400;
 const int MANUAL_FEED_START_SPEED = MANUAL_FEED_FULL_SPEED / 5; // 20% feed speed.
 const unsigned long MANUAL_FEED_RAMP_MS = 5000;
@@ -730,14 +797,11 @@ bool feedLedPatternActive = false;
 unsigned long feedLedLastUpdateMillis = 0;
 int feedLedHeadIndex = 0;
 
-// BLE auto-shutdown variables
-unsigned long bleStartupTime = 0;
-unsigned long bleIdleStartTime = 0;
+// BLE stay-on-while-awake: only torn down on deep sleep entry / explicit restart paths.
 unsigned long bleWakeGuardUntil = 0;
 unsigned long bleWakeGuardLastKick = 0;
 const unsigned long BLE_WAKE_GUARD_MS = 30 * 1000;
 const unsigned long BLE_WAKE_GUARD_INTERVAL_MS = 5000;
-const unsigned long BLE_TIMEOUT = 10 * 60 * 1000; // 10 minutes in milliseconds
 const unsigned long INACTIVITY_SLEEP_MS = 5 * 60 * 1000;  // 5 minutes - then deep sleep
 
 // Idle charging detection from VMON_CAL mV drift (lookback up to inactivity sleep window).
@@ -786,9 +850,21 @@ static int battFullLearnHead = 0;
 static bool battFullWasBusy = false;
 static unsigned long battFullPostBusyMs = 0;
 
-// Runtime DEV mode (persisted in NVS): when enabled, BLE stays on and inactivity sleep is disabled.
+// Runtime DEV mode (persisted in NVS): when enabled, inactivity deep sleep is disabled.
 const char* DEV_MODE_NAMESPACE = "system";
 const char* DEV_MODE_KEY = "dev_mode";
+const char* FAN_DUTY_NVS_KEY = "fan_duty";
+constexpr uint8_t FAN_DUTY_PHASE_IDLE = 0;
+constexpr uint8_t FAN_DUTY_PHASE_ON = 1;
+constexpr uint8_t FAN_DUTY_PHASE_OFF = 2;
+constexpr uint8_t FAN_DUTY_PHASE_POST_FLUSH = 3;
+constexpr uint64_t FAN_DUTY_POST_FLUSH_US = 5ULL * 60ULL * 1000000ULL;
+RTC_DATA_ATTR uint8_t rtcFanDutyPercent = 0;
+RTC_DATA_ATTR uint8_t rtcFanDutyPhase = FAN_DUTY_PHASE_IDLE;
+RTC_DATA_ATTR uint8_t rtcFanOutputOn = 0;
+RTC_DATA_ATTR uint8_t rtcFanScheduleValid = 0;
+RTC_DATA_ATTR uint64_t rtcFanDeadlineUs = 0;
+bool fanDutyApplyAfterFlush = false;
 const char* HOMING_DEFERRED_NVS_KEY = "homing_deferred";
 const char* HOMING_DEFER_REASON_NVS_KEY = "homing_defer_reason";
 const size_t HOMING_DEFER_REASON_MAX = 32;
@@ -798,6 +874,13 @@ const char* HW_MATRIX_NAMESPACE = "hwmeta";
 const char* HW_MATRIX_ACTIVE_KEY = "matrix";
 const char* HW_MATRIX_LAST_GOOD_KEY = "matrix_lkg";
 bool devModeEnabled = false;
+// USB injection. Not stored. Independent of devModeEnabled.
+bool testModeEnabled = false;
+bool usbTestButton1 = false;
+bool usbTestButton2 = false;
+bool usbTempOverride = false;
+float usbTempC = 0.0f;
+bool usbThermOpen = false;
 // M1/M2 fault handling controls.
 bool ignoreM12Faults = false;
 bool hasIgnoredM12Fault = false;
@@ -825,7 +908,6 @@ bool bleEnabled = true;
 
 void noteBleDiagnosticActivity() {
   lastActivityMillis = millis();
-  bleIdleStartTime = millis();
 }
 
 // OTA timing variables
@@ -942,11 +1024,34 @@ int ERROR_CODE = 0;
 //ERROR_CODE = 7 ==> EEPROM invalid (reflash/parameter recovery required)
 //ERROR_CODE = 8 ==> Heater fail-safe fault (crash recovery, MOSFET short, absolute max on-time)
 //ERROR_CODE = 9 ==> Heater absolute max temperature failsafe (MAX_TEMP_FAILSAFE_C exceeded)
+//ERROR_CODE = 10 ==> Task WDT unhealthy (loop task not subscribed / init failed)
+//ERROR_CODE = 11 ==> Main thermistor open / poor connection during flush
 const int EEPROM_INVALID_ERROR_CODE = 7;
 const int HEATER_FAILSAFE_ERROR_CODE = 8;
 const int HEATER_MAX_TEMP_FAILSAFE_ERROR_CODE = 9;
+const int TASK_WDT_UNHEALTHY_ERROR_CODE = 10;
+const int THERMISTOR_DISCONNECTED_ERROR_CODE = 11;
+
+const char* activeErrorCodeName(int errorCode) {
+  switch (errorCode) {
+    case 1: return "motor_timeout";
+    case 2: return "low_battery";
+    case 3: return "heater_overheat";
+    case 4: return "motor_fault";
+    case 5: return "heater_current_fail";
+    case 6: return "heater_max_wall";
+    case EEPROM_INVALID_ERROR_CODE: return "eeprom_invalid";
+    case HEATER_FAILSAFE_ERROR_CODE: return "heater_failsafe";
+    case HEATER_MAX_TEMP_FAILSAFE_ERROR_CODE: return "heater_max_temp_failsafe";
+    case TASK_WDT_UNHEALTHY_ERROR_CODE: return "task_wdt_unhealthy";
+    case THERMISTOR_DISCONNECTED_ERROR_CODE: return "thermistor_disconnected";
+    default: return "unknown";
+  }
+}
 const int HEATER_CURRENT_ADC_THRESHOLD = 200;
 const unsigned long TASK_WDT_TIMEOUT_MS = 5000UL;
+const uint8_t TASK_WDT_INIT_MAX_ATTEMPTS = 3;
+const unsigned long TASK_WDT_INIT_RETRY_DELAY_MS = 50UL;
 const uint32_t HEATER_RTC_MAGIC = 0x4854A101UL;
 const uint32_t CRASH_RTC_MAGIC = 0x43525348UL;
 
@@ -1026,6 +1131,7 @@ bool hwcfgActiveOnSpiffs = false;
 static bool g_pendingParamEepromSchemaStamp = false;
 HardwareMatrix hardwareMatrixScratchActive = {};
 HardwareMatrix hardwareMatrixScratchLastGood = {};
+HardwareMatrix hardwareMatrixVerifyScratch = {};
 // HWCFG scratch/snapshot buffers kept at file scope to avoid large loopTask stack frames.
 HWCFGConfigStore hwcfgScratchActive = {};
 HWCFGConfigStore hwcfgScratchLastGood = {};
@@ -1033,6 +1139,8 @@ HWCFGConfigStore hwcfgSnapshotStore = {};
 // File-scope verify buffer (~11KB); must not live on loopTask stack in saveHWCFGBlobFile.
 HWCFGConfigStore hwcfgVerifyScratch = {};
 HardwareMatrix hwcfgSnapshotMatrix = {};
+// SET_HW_COMPONENT / matrix mutate must not copy HardwareMatrix onto the BLE onWrite stack.
+HardwareMatrix hardwareMatrixCandidate = {};
 const char* HARDWARE_COMPONENT_NAMES[HW_COMPONENT_COUNT] = {
   "CONTROL_PANEL",
   "HEATING_ELEMENT",
@@ -1061,6 +1169,7 @@ const uint8_t M2NFAULT_PIN = 11; // GPIO11 (M2NFAULT)
 const int sealerFanPWM = 47;       // PWM input, 25 kHz
 const int sealerFanPwr = 4;        // Power enable (transistor)
 const int sealerFanReverse = 21;   // HIGH = reverse
+const int auxFanPin = 18;          // Auxiliary fan, active HIGH
 const int FAN_PWM_FREQ = 25000;
 const int FAN_PWM_RESOLUTION = 8;
 
@@ -1101,6 +1210,9 @@ static BatteryAssessment batteryAssessment = {0.0f, 0.0f, 0.0f, 0, 0, false, fal
 static bool bootBatteryCheckDone = false;
 static uint8_t runtimeSagStrikes = 0;
 static unsigned long runtimeSagLastStrikeMs = 0;
+static bool batteryAdcReadFailed = false;
+static char batteryAdcFailStage[32] = "";
+static unsigned long lastBatteryAdcFailLogMs = 0;
 
 // Motor shield instance - M1&M2 speed control only. Enable/fault pins are
 // handled separately because this hardware has one MAX14870 per motor.
@@ -1157,9 +1269,8 @@ void trustDoubleBeep() {
 void resetTrustState() {
   g_trustState = TRUST_STATE_UNTRUSTED;
   g_trustStartMs = 0;
-  for (int i = 0; i < totalLeds; i++) {
-    mcp_digitalWrite(getLedPin(i), LOW);
-  }
+  // BLE callbacks must not touch the MCP. loop() clears idle LEDs when no flush owns them.
+  pendingIdleLedClear = true;
 }
 
 void beginTrustWaiting() {
@@ -1171,9 +1282,7 @@ void beginTrustWaiting() {
 void onTrustConfirmedByFlushButton() {
   if (g_trustState != TRUST_STATE_WAITING) return;
   g_trustState = TRUST_STATE_TRUSTED;
-  for (int i = 0; i < totalLeds; i++) {
-    mcp_digitalWrite(getLedPin(i), LOW);
-  }
+  clearControlPanelLedsIfIdle();
   trustDoubleBeep();
 }
 
@@ -1181,9 +1290,7 @@ void updateTrustTimeout() {
   if (g_trustState != TRUST_STATE_WAITING) return;
   if ((millis() - g_trustStartMs) >= TRUST_TIMEOUT_MS) {
     g_trustState = TRUST_STATE_TIMEOUT;
-    for (int i = 0; i < totalLeds; i++) {
-      mcp_digitalWrite(getLedPin(i), LOW);
-    }
+    clearControlPanelLedsIfIdle();
   }
 }
 
@@ -1437,6 +1544,39 @@ class command_characteristic_callbacks: public BLECharacteristicCallbacks {
       sendSerialToBLE("Processed GET_DEV_MODE");
       return;
     }
+    if (cmd == "GET_FAN_DUTY") {
+      String statusMessage = buildFanDutyStatusMessage();
+      writeResponseToChannel(statusMessage);
+      Serial.printf("Processed GET_FAN_DUTY, returned %s\n", statusMessage.c_str());
+      sendSerialToBLE("Processed GET_FAN_DUTY");
+      return;
+    }
+    if (cmd.startsWith("SET_FAN_DUTY:")) {
+      if (!isTrustedConnection()) {
+        writeResponseToChannel("AUTH_REQUIRED");
+        Serial.println("SET_FAN_DUTY blocked - trust handshake required");
+        return;
+      }
+      String valueString = cmd.substring(String("SET_FAN_DUTY:").length());
+      valueString.trim();
+      if (valueString != "0" && valueString != "25" && valueString != "50" &&
+          valueString != "75" && valueString != "100") {
+        writeResponseToChannel("SET_FAN_DUTY_ERR:INVALID_VALUE");
+        Serial.printf("Rejected SET_FAN_DUTY with invalid value: '%s'\n", valueString.c_str());
+        sendSerialToBLE("SET_FAN_DUTY rejected: invalid value");
+        return;
+      }
+      uint8_t requestedDuty = (uint8_t)valueString.toInt();
+      if (!setFanDutyFromCommand(requestedDuty)) {
+        writeResponseToChannel("SET_FAN_DUTY_ERR:PERSIST_FAIL");
+        sendSerialToBLE("SET_FAN_DUTY failed: persist error");
+        return;
+      }
+      String ack = String("SET_FAN_DUTY_ACK:") + String(requestedDuty);
+      writeResponseToChannel(ack);
+      sendSerialToBLE("SET_FAN_DUTY applied");
+      return;
+    }
     if (cmd == "GET_FLUSH_COUNT") {
       String flushCountMessage = String("FLUSH_COUNT:") + String((unsigned long)lifetimeFlushCount);
       writeResponseToChannel(flushCountMessage);
@@ -1444,11 +1584,30 @@ class command_characteristic_callbacks: public BLECharacteristicCallbacks {
       sendSerialToBLE("Processed GET_FLUSH_COUNT");
       return;
     }
+    if (cmd == "GET_ERRORS") {
+      // Single latched fault. ERROR_CODE 0 means nothing is active.
+      String message = "ERRORS:NONE";
+      if (ERROR_CODE != 0) {
+        message = String("ERRORS:") + String(ERROR_CODE) + ":" + activeErrorCodeName(ERROR_CODE);
+      }
+      writeResponseToChannel(message);
+      Serial.printf("Processed GET_ERRORS, returned %s\n", message.c_str());
+      sendSerialToBLE("Processed GET_ERRORS");
+      return;
+    }
     if (cmd == "GET_BATTERY") {
       bool flushAllowed = false;
       assessBatteryUsable("get_battery", false, &flushAllowed);
       int level = batteryAssessment.valid ? batteryAssessment.usablePercent : 0;
-      float batteryVoltage = batteryAssessment.valid ? batteryAssessment.vIdle : readBatteryVoltageQuiet();
+      float batteryVoltage = 0.0f;
+      if (batteryAssessment.valid) {
+        batteryVoltage = batteryAssessment.vIdle;
+      } else {
+        BatteryVoltageSample sample;
+        if (sampleBatteryVoltage(&sample) && sample.valid) {
+          batteryVoltage = sample.voltage;
+        }
+      }
       String batteryMessage = String("BATTERY:") + String(level) + "," + String(batteryVoltage, 2) + "V";
       writeResponseToChannel(batteryMessage);
       Serial.printf("Processed GET_BATTERY, returned %s\n", batteryMessage.c_str());
@@ -1457,17 +1616,39 @@ class command_characteristic_callbacks: public BLECharacteristicCallbacks {
     }
     if (cmd == "GET_BATTERY_DEBUG") {
       // Support / diagnostics: ADC, VMON_CAL, corrected volts, learned full anchor.
-      float adc = 0.0f;
-      float mvCal = 0.0f;
-      float batteryVoltage = sampleBatteryVoltage(&adc, &mvCal);
-      char debugLine[192];
+      BatteryVoltageSample sample;
+      sampleBatteryVoltage(&sample);
+      char debugLine[224];
       snprintf(debugLine, sizeof(debugLine),
-               "BATTERY_DEBUG:ADC=%.1f,VMON_CAL=%.1fmV,Battery=%.2fV,charging=%d,vFullMv=%.1f,seed=%.1f",
-               adc, mvCal, batteryVoltage, isCharging ? 1 : 0,
+               "BATTERY_DEBUG:ADC=%.1f,VMON_CAL=%.1fmV,Battery=%.2fV,valid=%d,failedMv=%d,charging=%d,vFullMv=%.1f,seed=%.1f",
+               sample.adc, sample.mvCal,
+               sample.valid ? sample.voltage : 0.0f,
+               sample.valid ? 1 : 0,
+               sample.failedMvReads,
+               isCharging ? 1 : 0,
                vFullMv, vFullMvSeed);
       writeResponseToChannel(String(debugLine));
       Serial.printf("Processed GET_BATTERY_DEBUG, returned %s\n", debugLine);
       sendSerialToBLE("Processed GET_BATTERY_DEBUG");
+      return;
+    }
+    if (cmd == "GET_BATTERY_TEMP") {
+      BatteryTempSample sample;
+      sampleBatteryTemperature(&sample);
+      char tempLine[96];
+      if (sample.valid) {
+        snprintf(tempLine, sizeof(tempLine), "BATT_TEMP:%.1fC,ADC=%d,R=%.0f",
+                 sample.tempC, sample.adc, sample.resistanceOhms);
+      } else if (sample.resistanceOhms > 0.0f) {
+        snprintf(tempLine, sizeof(tempLine), "BATT_TEMP_ERR:%s,ADC=%d,R=%.0f",
+                 sample.error ? sample.error : "RANGE", sample.adc, sample.resistanceOhms);
+      } else {
+        snprintf(tempLine, sizeof(tempLine), "BATT_TEMP_ERR:%s,ADC=%d",
+                 sample.error ? sample.error : "RANGE", sample.adc);
+      }
+      writeResponseToChannel(String(tempLine));
+      Serial.printf("Processed GET_BATTERY_TEMP, returned %s\n", tempLine);
+      sendSerialToBLE("Processed GET_BATTERY_TEMP");
       return;
     }
     if (cmd == "RESET_BATTERY_CAL") {
@@ -1852,35 +2033,45 @@ class param_write_characteristic_callbacks: public BLECharacteristicCallbacks {
 };
 
 ControlPanelPinout getControlPanelPinout() {
-  if (CONTROL_PANEL_PINOUT_OVERRIDE == 5) {
-    return CP_PINOUT_V5_LEGACY;
+  if (CONTROL_PANEL_PINOUT_OVERRIDE == 20) {
+    return CP_PINOUT_V2_0;
+  }
+  if (CONTROL_PANEL_PINOUT_OVERRIDE == 22) {
+    return CP_PINOUT_V2_2;
   }
   if (CONTROL_PANEL_PINOUT_OVERRIDE == 6) {
     return CP_PINOUT_V6;
   }
   if (hardwareMatrixInitialized) {
     const char* ver = hardwareMatrix.components[HW_CONTROL_PANEL].current_version;
+    if (strcmp(ver, "2.2") == 0) {
+      return CP_PINOUT_V2_2;
+    }
     if (ver[0] == '6' && ver[1] == '\0') {
       return CP_PINOUT_V6;
     }
   }
-  return CP_PINOUT_V5_LEGACY;
+  return CP_PINOUT_V2_0;
 }
 
 void configureControlPanelMcpInputs() {
   if (!mcpInitialized) {
     return;
   }
-  if (getControlPanelPinout() == CP_PINOUT_V6) {
+  ControlPanelPinout pinout = getControlPanelPinout();
+  if (pinout == CP_PINOUT_V6) {
     mcp.pinMode(CP_V6_BTN1_MCP, INPUT_PULLUP);
     mcp.pinMode(CP_V6_BTN2_MCP, INPUT_PULLUP);
+  } else if (pinout == CP_PINOUT_V2_2) {
+    mcp.pinMode(CP_V2_2_BTN1_MCP, INPUT_PULLUP);
+    mcp.pinMode(CP_V2_2_BTN2_MCP, INPUT_PULLUP);
   } else {
-    mcp.pinMode(CP_V5_BTN2_MCP, INPUT_PULLUP);
+    mcp.pinMode(CP_V2_0_BTN2_MCP, INPUT_PULLUP);
   }
 }
 
 const int* getActiveLedPins() {
-  return getControlPanelPinout() == CP_PINOUT_V6 ? ledPinsV6 : ledPinsV5;
+  return getControlPanelPinout() == CP_PINOUT_V6 ? ledPinsV6 : ledPinsV2_0;
 }
 
 int getLedPin(int uiIndex) {
@@ -1968,30 +2159,216 @@ int mcp_digitalRead(int pin) {
   return mcp.digitalRead(pin);
 }
 
+// ESP32 Arduino 3.x TwoWire has no lastError(). A button sample is valid only when
+// the GPIOAB transaction itself succeeds. Failure reports released (not pressed).
+bool mcpReadInputLow(int pin) {
+  if (!mcpInitialized || pin < 0 || pin > 15) {
+    return false;
+  }
+  const uint8_t addr = 0x20;
+  const uint8_t gpioAbReg = 0x12;  // GPIOA, BANK=0
+  myI2C.beginTransmission(addr);
+  myI2C.write(gpioAbReg);
+  if (myI2C.endTransmission(false) != 0) {
+    return false;
+  }
+  if (myI2C.requestFrom(addr, (size_t)2, true) != 2) {
+    return false;
+  }
+  uint8_t gpioA = (uint8_t)myI2C.read();
+  uint8_t gpioB = (uint8_t)myI2C.read();
+  uint16_t gpio = (uint16_t)gpioA | ((uint16_t)gpioB << 8);
+  return ((gpio >> pin) & 0x1) == 0;
+}
+
+bool noteFlushCancelSample(bool pressed) {
+  if (!pressed) {
+    flushCancelConfirmSamples = 0;
+    return false;
+  }
+  if (flushCancelConfirmSamples < 2) {
+    flushCancelConfirmSamples++;
+  }
+  return flushCancelConfirmSamples >= 2;
+}
+
 void logControlPanelPinout() {
-  if (getControlPanelPinout() == CP_PINOUT_V6) {
-    Serial.println("Control panel pinout: v6 (MCP6 + MCP14, wake GPIO2); LEDs use v6 map");
-    SerialBLE_println("Control panel pinout: v6 (MCP6 + MCP14, wake GPIO2); LEDs use v6 map");
+  ControlPanelPinout pinout = getControlPanelPinout();
+  if (pinout == CP_PINOUT_V6) {
+    Serial.println("Control panel pinout: v6 dormant (MCP6 + MCP14, wake GPIO2); LEDs use v6 map");
+    SerialBLE_println("Control panel pinout: v6 dormant (MCP6 + MCP14, wake GPIO2); LEDs use v6 map");
+  } else if (pinout == CP_PINOUT_V2_2) {
+    Serial.println("Control panel pinout: silk 2.2 (MCP7 flush + MCP15 feed, wake GPIO2); LEDs use v2.0 map");
+    SerialBLE_println("Control panel pinout: silk 2.2 (MCP7 flush + MCP15 feed, wake GPIO2); LEDs use v2.0 map");
   } else {
-    Serial.println("Control panel pinout: v5 legacy (GPIO2 + MCP15); LEDs use v5 map");
-    SerialBLE_println("Control panel pinout: v5 legacy (GPIO2 + MCP15); LEDs use v5 map");
+    Serial.println("Control panel pinout: silk 2.0 (GPIO2 flush + MCP15 feed); LEDs use v2.0 map");
+    SerialBLE_println("Control panel pinout: silk 2.0 (GPIO2 flush + MCP15 feed); LEDs use v2.0 map");
   }
 }
 
 bool readControlPanelButton1() {
   ControlPanelPinout pinout = getControlPanelPinout();
+  bool pressed;
   if (pinout == CP_PINOUT_V6) {
-    return mcp_digitalRead(CP_V6_BTN1_MCP) == LOW;
+    pressed = mcpReadInputLow(CP_V6_BTN1_MCP);
+  } else if (pinout == CP_PINOUT_V2_2) {
+    pressed = mcpReadInputLow(CP_V2_2_BTN1_MCP);
+  } else {
+    pressed = digitalRead(controlPanelWake) == LOW;
   }
-  return digitalRead(controlPanelWake) == LOW;
+  return pressed || (testModeEnabled && usbTestButton1);
 }
 
 bool readControlPanelButton2() {
   ControlPanelPinout pinout = getControlPanelPinout();
+  bool pressed;
   if (pinout == CP_PINOUT_V6) {
-    return mcp_digitalRead(CP_V6_BTN2_MCP) == LOW;
+    pressed = mcpReadInputLow(CP_V6_BTN2_MCP);
+  } else if (pinout == CP_PINOUT_V2_2) {
+    pressed = mcpReadInputLow(CP_V2_2_BTN2_MCP);
+  } else {
+    pressed = mcpReadInputLow(CP_V2_0_BTN2_MCP);
   }
-  return mcp_digitalRead(CP_V5_BTN2_MCP) == LOW;
+  return pressed || (testModeEnabled && usbTestButton2);
+}
+
+static void setTestModeEnabled(bool enabled) {
+  testModeEnabled = enabled;
+  if (!enabled) {
+    usbTestButton1 = false;
+    usbTestButton2 = false;
+    usbTempOverride = false;
+    usbThermOpen = false;
+  }
+}
+
+static bool usbTestModeOrReject() {
+  if (testModeEnabled) {
+    return true;
+  }
+  Serial.println("TEST_MODE_REQUIRED");
+  return false;
+}
+
+static void handleUsbTestLine(char* line) {
+  while (*line == ' ' || *line == '\t') {
+    line++;
+  }
+  if (line[0] == '\0') {
+    return;
+  }
+  if (strcmp(line, "GET_TEST_MODE") == 0) {
+    Serial.printf("TEST_MODE:%d\n", testModeEnabled ? 1 : 0);
+    return;
+  }
+  if (strncmp(line, "TEST_MODE:", 10) == 0) {
+    if (line[10] == '1' && line[11] == '\0') {
+      setTestModeEnabled(true);
+    } else if (line[10] == '0' && line[11] == '\0') {
+      setTestModeEnabled(false);
+    } else {
+      Serial.println("USB_CMD_ERR:BAD_TEST_MODE");
+      return;
+    }
+    Serial.printf("TEST_MODE:%d\n", testModeEnabled ? 1 : 0);
+    return;
+  }
+  if (strncmp(line, "TEMP:", 5) == 0) {
+    if (!usbTestModeOrReject()) {
+      return;
+    }
+    if (strcmp(line + 5, "CLEAR") == 0) {
+      usbTempOverride = false;
+      Serial.println("TEMP:CLEAR");
+      return;
+    }
+    char* end = nullptr;
+    float value = strtof(line + 5, &end);
+    if (end == line + 5 || (end && *end != '\0')) {
+      Serial.println("USB_CMD_ERR:BAD_TEMP");
+      return;
+    }
+    usbTempOverride = true;
+    usbTempC = value;
+    Serial.printf("TEMP:%.1f\n", usbTempC);
+    return;
+  }
+  if (strncmp(line, "THERM:", 6) == 0) {
+    if (!usbTestModeOrReject()) {
+      return;
+    }
+    if (strcmp(line + 6, "OPEN") == 0) {
+      usbThermOpen = true;
+      Serial.println("THERM:OPEN");
+      return;
+    }
+    if (strcmp(line + 6, "CLEAR") == 0) {
+      usbThermOpen = false;
+      Serial.println("THERM:CLEAR");
+      return;
+    }
+    Serial.println("USB_CMD_ERR:BAD_THERM");
+    return;
+  }
+  if (strcmp(line, "CLEAR_FAULT") == 0) {
+    if (!usbTestModeOrReject()) {
+      return;
+    }
+    ERROR_CODE = 0;
+    Serial.println("CLEAR_FAULT");
+    return;
+  }
+  if (strncmp(line, "BUTTON:", 7) == 0) {
+    if (!usbTestModeOrReject()) {
+      return;
+    }
+    int button = line[7] - '0';
+    int level = (line[8] == ':' && line[10] == '\0') ? (line[9] - '0') : -1;
+    if ((button != 1 && button != 2) || (level != 0 && level != 1)) {
+      Serial.println("USB_CMD_ERR:BAD_BUTTON");
+      return;
+    }
+    if (button == 1) {
+      usbTestButton1 = level == 1;
+    } else {
+      usbTestButton2 = level == 1;
+    }
+    Serial.printf("BUTTON:%d:%d\n", button, level);
+    return;
+  }
+  Serial.println("USB_CMD_ERR:UNKNOWN");
+}
+
+void pollUsbTestCommands() {
+  static char line[48];
+  static uint8_t len = 0;
+  static bool overflow = false;
+  while (Serial.available() > 0) {
+    int raw = Serial.read();
+    if (raw < 0) {
+      break;
+    }
+    char ch = (char)raw;
+    if (ch == '\r') {
+      continue;
+    }
+    if (ch != '\n') {
+      if (len < sizeof(line) - 1) {
+        line[len++] = ch;
+      } else {
+        overflow = true;
+      }
+      continue;
+    }
+    line[len] = '\0';
+    len = 0;
+    if (overflow) {
+      overflow = false;
+      Serial.println("USB_CMD_ERR:TOO_LONG");
+      continue;
+    }
+    handleUsbTestLine(line);
+  }
 }
 
 bool readControlPanelWakeLine() {
@@ -2660,14 +3037,25 @@ static String getCurrentContextString() {
   return String(buf);
 }
 
+static uint64_t logTimestampMs() {
+  return esp_rtc_get_time_us() / 1000ULL;
+}
+
 void logError(const char* type, int code, const char* msg) {
   logError(type, code, msg, true);
 }
 
 void logError(const char* type, int code, const char* msg, bool includeContext) {
   if (!errorLogInitialized) return;
-  unsigned long ts = millis();
-  String line = String(type) + "," + String(ts) + "," + String(code) + "," + String(msg);
+  char prefix[96];
+  snprintf(prefix, sizeof(prefix), "%s,%llu,%d,",
+           type ? type : "",
+           (unsigned long long)logTimestampMs(),
+           code);
+  String line = prefix;
+  if (msg) {
+    line += msg;
+  }
   if (includeContext) line += getCurrentContextString();
   if (line.length() > LOG_LINE_MAX_LEN) line = line.substring(0, LOG_LINE_MAX_LEN);
   line += "\n";
@@ -3227,7 +3615,8 @@ void initializeDefaultHardwareMatrix(HardwareMatrix& matrix) {
   matrix.matrix_magic = HW_MATRIX_MAGIC;
   matrix.matrix_schema_version = HW_MATRIX_SCHEMA_VERSION;
   matrix.component_count = HW_COMPONENT_COUNT;
-  setHardwareComponentDefaults(matrix.components[HW_CONTROL_PANEL], "5", "CONTROL INTERFACE FOR DEVICE", "2026-02-28");
+  // First boot only. A stored matrix is loaded as-is (legacy "5" still migrates to "2.0").
+  setHardwareComponentDefaults(matrix.components[HW_CONTROL_PANEL], "2.2", "CONTROL INTERFACE FOR DEVICE", "2026-02-28");
   setHardwareComponentDefaults(matrix.components[HW_HEATING_ELEMENT], "1", "VERSION OF THE HEATING ELEMENT IN THE SEALING MECHANISM", "2026-02-28");
   setHardwareComponentDefaults(matrix.components[HW_MAIN_CIRCUIT_BOARD], "5", "MAIN CONROL PANEL FOR LOGIC", "2026-02-28");
   setHardwareComponentDefaults(matrix.components[HW_VACUUM_FAN], "1", "FAN IN THE SEALER HARDWARE TO ADJUST INTERNAL PRESSURE", "2026-02-28");
@@ -3259,11 +3648,43 @@ bool syncSoftwareVersionMatrixEntry(HardwareMatrix& matrix) {
   return changed;
 }
 
-bool tryLoadHardwareMatrixFromNvs(const char* key, HardwareMatrix& outMatrix, String& validationError, bool* outRepaired) {
-  if (!loadHardwareMatrixBlob(key, outMatrix)) {
+bool migrateControlPanelVersion5To2_0(HardwareMatrix& matrix) {
+  HardwareComponentEntry& entry = matrix.components[HW_CONTROL_PANEL];
+  if (strcmp(entry.current_version, "5") != 0) {
     return false;
   }
-  bool repaired = syncSoftwareVersionMatrixEntry(outMatrix);
+  copyBoundedString(entry.previous_version, sizeof(entry.previous_version), entry.current_version);
+  copyBoundedString(entry.previous_description, sizeof(entry.previous_description), entry.current_description);
+  copyBoundedString(entry.previous_install_date, sizeof(entry.previous_install_date), entry.install_date);
+  copyBoundedString(entry.current_version, sizeof(entry.current_version), "2.0");
+  refreshHardwareMatrixCRC(matrix);
+  return true;
+}
+
+bool syncHardwareMatrixRepairs(HardwareMatrix& matrix) {
+  bool changed = syncSoftwareVersionMatrixEntry(matrix);
+  if (migrateControlPanelVersion5To2_0(matrix)) {
+    changed = true;
+  }
+  return changed;
+}
+
+bool tryLoadHardwareMatrixFromNvs(const char* key, HardwareMatrix& outMatrix, String& validationError, bool* outRepaired) {
+  if (!loadHardwareMatrixBlobFromNvs(key, outMatrix)) {
+    return false;
+  }
+  bool repaired = syncHardwareMatrixRepairs(outMatrix);
+  if (outRepaired != NULL) {
+    *outRepaired = repaired;
+  }
+  return validateHardwareMatrix(outMatrix, &validationError);
+}
+
+bool tryLoadHardwareMatrixFromSpiffs(const char* path, HardwareMatrix& outMatrix, String& validationError, bool* outRepaired) {
+  if (!loadHardwareMatrixBlobFromSpiffs(path, outMatrix)) {
+    return false;
+  }
+  bool repaired = syncHardwareMatrixRepairs(outMatrix);
   if (outRepaired != NULL) {
     *outRepaired = repaired;
   }
@@ -3330,7 +3751,7 @@ bool validateHardwareMatrix(const HardwareMatrix& matrix, String* errorCode) {
   return true;
 }
 
-bool loadHardwareMatrixBlob(const char* key, HardwareMatrix& outMatrix) {
+bool loadHardwareMatrixBlobFromNvs(const char* key, HardwareMatrix& outMatrix) {
   nvs_handle_t nvsHandle;
   esp_err_t err = nvs_open(HW_MATRIX_NAMESPACE, NVS_READONLY, &nvsHandle);
   if (err != ESP_OK) {
@@ -3349,27 +3770,98 @@ bool loadHardwareMatrixBlob(const char* key, HardwareMatrix& outMatrix) {
   return err == ESP_OK;
 }
 
-bool saveHardwareMatrixBlob(const HardwareMatrix& matrix, bool updateLastKnownGood) {
+bool loadHardwareMatrixBlobFromSpiffs(const char* path, HardwareMatrix& outMatrix) {
+  if (path == NULL) {
+    return false;
+  }
+  File f = SPIFFS.open(path, "r");
+  if (!f) {
+    return false;
+  }
+  if (f.size() != sizeof(HardwareMatrix)) {
+    f.close();
+    return false;
+  }
+  size_t bytesRead = f.read(reinterpret_cast<uint8_t*>(&outMatrix), sizeof(HardwareMatrix));
+  f.close();
+  return bytesRead == sizeof(HardwareMatrix);
+}
+
+static bool eraseHwMatrixNvsKey(const char* key) {
   nvs_handle_t nvsHandle;
   esp_err_t err = nvs_open(HW_MATRIX_NAMESPACE, NVS_READWRITE, &nvsHandle);
   if (err != ESP_OK) {
-    Serial.printf("Failed to open hardware matrix NVS namespace: %s\n", esp_err_to_name(err));
     return false;
   }
-
-  err = nvs_set_blob(nvsHandle, HW_MATRIX_ACTIVE_KEY, &matrix, sizeof(HardwareMatrix));
-  if (err == ESP_OK && updateLastKnownGood) {
-    err = nvs_set_blob(nvsHandle, HW_MATRIX_LAST_GOOD_KEY, &matrix, sizeof(HardwareMatrix));
-  }
+  err = nvs_erase_key(nvsHandle, key);
   if (err == ESP_OK) {
     err = nvs_commit(nvsHandle);
+  } else if (err == ESP_ERR_NVS_NOT_FOUND) {
+    err = ESP_OK;
   }
   nvs_close(nvsHandle);
+  return err == ESP_OK;
+}
 
-  if (err != ESP_OK) {
-    Serial.printf("Failed to persist hardware matrix: %s\n", esp_err_to_name(err));
+bool eraseHardwareMatrixNvsCopies() {
+  bool erased = false;
+  if (eraseHwMatrixNvsKey(HW_MATRIX_ACTIVE_KEY)) {
+    erased = true;
+  }
+  if (eraseHwMatrixNvsKey(HW_MATRIX_LAST_GOOD_KEY)) {
+    erased = true;
+  }
+  return erased;
+}
+
+bool saveHardwareMatrixBlobFile(const char* path, const HardwareMatrix& matrix) {
+  if (path == NULL) {
     return false;
   }
+  String tempPath = String(path) + ".tmp";
+  SPIFFS.remove(tempPath.c_str());
+
+  File f = SPIFFS.open(tempPath.c_str(), "w");
+  if (!f) {
+    Serial.printf("Hardware matrix SPIFFS open failed: %s\n", tempPath.c_str());
+    return false;
+  }
+  size_t bytesWritten = f.write(reinterpret_cast<const uint8_t*>(&matrix), sizeof(HardwareMatrix));
+  f.flush();
+  f.close();
+  if (bytesWritten != sizeof(HardwareMatrix)) {
+    SPIFFS.remove(tempPath.c_str());
+    Serial.printf("Hardware matrix SPIFFS short write: %u/%u bytes\n",
+                  (unsigned)bytesWritten, (unsigned)sizeof(HardwareMatrix));
+    return false;
+  }
+
+  SPIFFS.remove(path);
+  if (!SPIFFS.rename(tempPath.c_str(), path)) {
+    SPIFFS.remove(tempPath.c_str());
+    Serial.printf("Hardware matrix SPIFFS rename failed: %s -> %s\n", tempPath.c_str(), path);
+    return false;
+  }
+
+  memset(&hardwareMatrixVerifyScratch, 0, sizeof(hardwareMatrixVerifyScratch));
+  if (!loadHardwareMatrixBlobFromSpiffs(path, hardwareMatrixVerifyScratch) ||
+      computeHardwareMatrixCRC(hardwareMatrixVerifyScratch) != hardwareMatrixVerifyScratch.crc32) {
+    Serial.printf("Hardware matrix SPIFFS verify failed: %s\n", path);
+    return false;
+  }
+  return true;
+}
+
+bool saveHardwareMatrixBlob(const HardwareMatrix& matrix, bool updateLastKnownGood) {
+  bool saved = saveHardwareMatrixBlobFile(HW_MATRIX_ACTIVE_FILE, matrix);
+  if (saved && updateLastKnownGood) {
+    saved = saveHardwareMatrixBlobFile(HW_MATRIX_LAST_GOOD_FILE, matrix);
+  }
+  if (!saved) {
+    Serial.println("Failed to persist hardware matrix: SPIFFS_WRITE_FAIL");
+    return false;
+  }
+  eraseHardwareMatrixNvsCopies();
   return true;
 }
 
@@ -3420,15 +3912,55 @@ bool initializeHardwareMatrix() {
   String validationError = "";
   bool repaired = false;
   memset(&hardwareMatrixScratchActive, 0, sizeof(hardwareMatrixScratchActive));
-  if (tryLoadHardwareMatrixFromNvs(HW_MATRIX_ACTIVE_KEY, hardwareMatrixScratchActive, validationError, &repaired)) {
+  if (tryLoadHardwareMatrixFromSpiffs(HW_MATRIX_ACTIVE_FILE, hardwareMatrixScratchActive, validationError, &repaired)) {
     hardwareMatrix = hardwareMatrixScratchActive;
     hardwareMatrixInitialized = true;
     if (repaired) {
       saveHardwareMatrixBlob(hardwareMatrix, false);
-      Serial.println("Hardware matrix repaired (software version install date)");
+      Serial.println("Hardware matrix repaired (software version / control panel migration)");
+    }
+    eraseHardwareMatrixNvsCopies();
+    Serial.println("Hardware matrix loaded from SPIFFS active record");
+    logBootTiming("hw_matrix_path,spiffs_active");
+    return true;
+  }
+
+  if (validationError.length() > 0) {
+    Serial.printf("Active hardware matrix invalid (%s), trying last-known-good\n", validationError.c_str());
+  }
+
+  validationError = "";
+  repaired = false;
+  memset(&hardwareMatrixScratchLastGood, 0, sizeof(hardwareMatrixScratchLastGood));
+  if (tryLoadHardwareMatrixFromSpiffs(HW_MATRIX_LAST_GOOD_FILE, hardwareMatrixScratchLastGood, validationError, &repaired)) {
+    hardwareMatrix = hardwareMatrixScratchLastGood;
+    hardwareMatrixInitialized = true;
+    saveHardwareMatrixBlob(hardwareMatrix, false);
+    if (repaired) {
+      Serial.println("Hardware matrix repaired (software version / control panel migration)");
+    }
+    eraseHardwareMatrixNvsCopies();
+    Serial.println("Recovered hardware matrix from SPIFFS last-known-good record");
+    logBootTiming("hw_matrix_path,spiffs_last_good");
+    return true;
+  }
+
+  validationError = "";
+  repaired = false;
+  memset(&hardwareMatrixScratchActive, 0, sizeof(hardwareMatrixScratchActive));
+  if (tryLoadHardwareMatrixFromNvs(HW_MATRIX_ACTIVE_KEY, hardwareMatrixScratchActive, validationError, &repaired)) {
+    hardwareMatrix = hardwareMatrixScratchActive;
+    hardwareMatrixInitialized = true;
+    if (repaired) {
+      Serial.println("Hardware matrix repaired (software version / control panel migration)");
+    }
+    if (saveHardwareMatrixBlob(hardwareMatrix, true)) {
+      Serial.println("Migrated hardware matrix from NVS to SPIFFS");
+    } else {
+      Serial.println("WARNING: hardware matrix loaded from NVS but SPIFFS migrate failed");
     }
     Serial.println("Hardware matrix loaded from active NVS record");
-    logBootTiming("hw_matrix_path,active_nvs");
+    logBootTiming("hw_matrix_path,nvs_active_migrated");
     return true;
   }
 
@@ -3442,12 +3974,14 @@ bool initializeHardwareMatrix() {
   if (tryLoadHardwareMatrixFromNvs(HW_MATRIX_LAST_GOOD_KEY, hardwareMatrixScratchLastGood, validationError, &repaired)) {
     hardwareMatrix = hardwareMatrixScratchLastGood;
     hardwareMatrixInitialized = true;
-    saveHardwareMatrixBlob(hardwareMatrix, false);
     if (repaired) {
-      Serial.println("Hardware matrix repaired (software version install date)");
+      Serial.println("Hardware matrix repaired (software version / control panel migration)");
+    }
+    if (saveHardwareMatrixBlob(hardwareMatrix, true)) {
+      Serial.println("Migrated hardware matrix last-known-good from NVS to SPIFFS");
     }
     Serial.println("Recovered hardware matrix from last-known-good record");
-    logBootTiming("hw_matrix_path,last_good");
+    logBootTiming("hw_matrix_path,nvs_last_good_migrated");
     return true;
   }
 
@@ -3493,7 +4027,8 @@ bool setHardwareComponentByName(const String& componentName, const String& versi
     errorCode = "BAD_VERSION";
     return false;
   }
-  if (componentId == HW_CONTROL_PANEL && versionTrim != "5" && versionTrim != "6") {
+  if (componentId == HW_CONTROL_PANEL &&
+      versionTrim != "2.0" && versionTrim != "2.2" && versionTrim != "6") {
     errorCode = "BAD_VERSION";
     return false;
   }
@@ -3510,28 +4045,28 @@ bool setHardwareComponentByName(const String& componentName, const String& versi
     return false;
   }
 
-  HardwareMatrix candidate = hardwareMatrix;
-  HardwareComponentEntry& entry = candidate.components[componentId];
+  hardwareMatrixCandidate = hardwareMatrix;
+  HardwareComponentEntry& entry = hardwareMatrixCandidate.components[componentId];
   copyBoundedString(entry.previous_version, sizeof(entry.previous_version), entry.current_version);
   copyBoundedString(entry.previous_description, sizeof(entry.previous_description), entry.current_description);
   copyBoundedString(entry.previous_install_date, sizeof(entry.previous_install_date), entry.install_date);
   copyBoundedString(entry.current_version, sizeof(entry.current_version), versionTrim.c_str());
   copyBoundedString(entry.current_description, sizeof(entry.current_description), descriptionTrim.c_str());
   copyBoundedString(entry.install_date, sizeof(entry.install_date), installTrim.c_str());
-  refreshHardwareMatrixCRC(candidate);
+  refreshHardwareMatrixCRC(hardwareMatrixCandidate);
 
   String validationError;
-  if (!validateHardwareMatrix(candidate, &validationError)) {
+  if (!validateHardwareMatrix(hardwareMatrixCandidate, &validationError)) {
     errorCode = String("INVALID_MATRIX_") + validationError;
     return false;
   }
 
-  if (!saveHardwareMatrixBlob(candidate, true)) {
+  if (!saveHardwareMatrixBlob(hardwareMatrixCandidate, true)) {
     errorCode = "PERSIST_FAIL";
     return false;
   }
 
-  hardwareMatrix = candidate;
+  hardwareMatrix = hardwareMatrixCandidate;
   errorCode = "";
   Serial.printf("Hardware matrix component updated: %s -> version=%s date=%s\n",
                 HARDWARE_COMPONENT_NAMES[componentId],
@@ -3995,6 +4530,16 @@ bool reclaimNvsSpaceForParamEeprom() {
       reclaimed = true;
     }
   }
+  if (SPIFFS.exists(HW_MATRIX_ACTIVE_FILE) || SPIFFS.exists(HW_MATRIX_LAST_GOOD_FILE)) {
+    if (eraseHwMatrixNvsKey(HW_MATRIX_ACTIVE_KEY)) {
+      Serial.println("Reclaimed NVS: erased hwmeta/matrix (SPIFFS copy retained)");
+      reclaimed = true;
+    }
+    if (eraseHwMatrixNvsKey(HW_MATRIX_LAST_GOOD_KEY)) {
+      Serial.println("Reclaimed NVS: erased hwmeta/matrix_lkg (SPIFFS copy retained)");
+      reclaimed = true;
+    }
+  }
   if (reclaimed) {
     SerialBLE_println("Reclaimed NVS space for param EEPROM");
     logBootTiming("nvs_reclaim_hwcfg_done");
@@ -4071,7 +4616,7 @@ void initializeDefaultHWCFG(HWCFGConfigStore& store) {
   memset(&store, 0, sizeof(store));
   store.magic = HWCFG_MAGIC;
   store.schema_version = HWCFG_SCHEMA_VERSION;
-  store.profile_count = 1;
+  store.profile_count = 2;
   store.active_profile_id[0] = '\0';
   store.last_good_profile_id[0] = '\0';
   store.active_validated = 0;
@@ -4081,6 +4626,12 @@ void initializeDefaultHWCFG(HWCFGConfigStore& store) {
   copyBoundedString(cpV6.component_name, sizeof(cpV6.component_name), "CONTROL_PANEL");
   copyBoundedString(cpV6.component_version, sizeof(cpV6.component_version), "6");
   cpV6.params_blob[0] = '\0';
+  HWCFGProfileEntry& cpV22 = store.profiles[1];
+  cpV22.in_use = 1;
+  copyBoundedString(cpV22.profile_id, sizeof(cpV22.profile_id), "cp_v2_2_pinout");
+  copyBoundedString(cpV22.component_name, sizeof(cpV22.component_name), "CONTROL_PANEL");
+  copyBoundedString(cpV22.component_version, sizeof(cpV22.component_version), "2.2");
+  cpV22.params_blob[0] = '\0';
   refreshHWCFGCRC(store);
 }
 
@@ -4282,7 +4833,10 @@ String handleHWCFGCommand(const String& cmd) {
     String version = versionPart.substring(String("version=").length());
     component.trim();
     version.trim();
-    if (profileId.length() == 0 || component.length() == 0 || version.length() == 0 || paramsBlob.length() == 0) {
+    if (profileId.length() == 0 || component.length() == 0 || version.length() == 0) {
+      return "HWCFG_VALIDATE_ERR:BAD_FORMAT";
+    }
+    if (paramsBlob.length() == 0 && component != "CONTROL_PANEL") {
       return "HWCFG_VALIDATE_ERR:BAD_FORMAT";
     }
     if (profileId.length() >= HWCFG_PROFILE_ID_LEN || component.length() >= HW_COMPONENT_DESC_LEN ||
@@ -4719,9 +5273,7 @@ bool setDevModeEnabled(bool enabled) {
     return false;
   }
   devModeEnabled = enabled;
-  // Restart power-saving timers so mode transitions are predictable.
-  bleStartupTime = millis();
-  bleIdleStartTime = millis();
+  // Restart inactivity timer so mode transitions are predictable.
   lastActivityMillis = millis();
   Serial.printf("DEV mode updated: %d\n", devModeEnabled ? 1 : 0);
   return true;
@@ -4806,6 +5358,12 @@ static bool otaIsAbnormalResetReason(esp_reset_reason_t reason) {
          reason == ESP_RST_BROWNOUT || reason == ESP_RST_SDIO || reason == ESP_RST_INT_WDT;
 }
 
+// NVS key names are limited to NVS_KEY_NAME_MAX_SIZE-1 characters.
+static constexpr char NVS_KEY_RB_SUBTYPE[] = "rb_subtype";
+static constexpr char NVS_KEY_TAIL_MIRRORED[] = "tail_mirrored";
+static_assert(sizeof(NVS_KEY_RB_SUBTYPE) <= NVS_KEY_NAME_MAX_SIZE, "rb_subtype exceeds NVS key limit");
+static_assert(sizeof(NVS_KEY_TAIL_MIRRORED) <= NVS_KEY_NAME_MAX_SIZE, "tail_mirrored exceeds NVS key limit");
+
 static void loadOtaDiag(OtaDiagStore& diag) {
   initDefaultOtaDiag(diag);
   nvs_handle_t nvs_handle;
@@ -4820,7 +5378,7 @@ static void loadOtaDiag(OtaDiagStore& diag) {
   }
 
   uint8_t rollbackSubtype = OTA_SUBTYPE_UNSET;
-  if (nvs_get_u8(nvs_handle, "rollback_subtype", &rollbackSubtype) == ESP_OK) {
+  if (nvs_get_u8(nvs_handle, NVS_KEY_RB_SUBTYPE, &rollbackSubtype) == ESP_OK) {
     (void)rollbackSubtype;
   }
 
@@ -4829,7 +5387,7 @@ static void loadOtaDiag(OtaDiagStore& diag) {
     diag.log_tail_len = tailLen;
   }
   uint8_t mirrored = 0;
-  if (nvs_get_u8(nvs_handle, "log_tail_mirrored", &mirrored) == ESP_OK) {
+  if (nvs_get_u8(nvs_handle, NVS_KEY_TAIL_MIRRORED, &mirrored) == ESP_OK) {
     diag.log_tail_mirrored = mirrored;
   }
 
@@ -4838,25 +5396,31 @@ static void loadOtaDiag(OtaDiagStore& diag) {
 
 static bool saveOtaDiag(const OtaDiagStore& diag) {
   nvs_handle_t nvs_handle;
-  if (nvs_open("ota", NVS_READWRITE, &nvs_handle) != ESP_OK) {
+  esp_err_t err = nvs_open("ota", NVS_READWRITE, &nvs_handle);
+  if (err != ESP_OK) {
+    Serial.printf("ERROR: Failed to store ota diag: %s\n", esp_err_to_name(err));
     return false;
   }
 
   OtaDiagStore toWrite = diag;
   toWrite.magic = OTA_DIAG_MAGIC;
   toWrite.schema = OTA_DIAG_SCHEMA;
-  esp_err_t err = nvs_set_blob(nvs_handle, "ota_diag", &toWrite, sizeof(toWrite));
+  err = nvs_set_blob(nvs_handle, "ota_diag", &toWrite, sizeof(toWrite));
   if (err == ESP_OK) {
     err = nvs_set_u16(nvs_handle, "log_tail_len", toWrite.log_tail_len);
   }
   if (err == ESP_OK) {
-    err = nvs_set_u8(nvs_handle, "log_tail_mirrored", toWrite.log_tail_mirrored);
+    err = nvs_set_u8(nvs_handle, NVS_KEY_TAIL_MIRRORED, toWrite.log_tail_mirrored);
   }
   if (err == ESP_OK) {
     err = nvs_commit(nvs_handle);
   }
   nvs_close(nvs_handle);
-  return err == ESP_OK;
+  if (err != ESP_OK) {
+    Serial.printf("ERROR: Failed to store ota diag: %s\n", esp_err_to_name(err));
+    return false;
+  }
+  return true;
 }
 
 bool isOnOtaTargetPartition() {
@@ -4900,7 +5464,7 @@ static bool captureSpiffsLogTailToNvs(OtaDiagStore& diag) {
     nvs_erase_key(nvs_handle, "ota_log_tail");
   }
   nvs_set_u16(nvs_handle, "log_tail_len", diag.log_tail_len);
-  nvs_set_u8(nvs_handle, "log_tail_mirrored", 0);
+  nvs_set_u8(nvs_handle, NVS_KEY_TAIL_MIRRORED, 0);
   nvs_commit(nvs_handle);
   nvs_close(nvs_handle);
   return true;
@@ -5114,22 +5678,62 @@ static const esp_partition_t* findAlternateOtaSlotPartition() {
   return alt;
 }
 
+static bool nvsNeedsSpace(esp_err_t err) {
+  return err == ESP_ERR_NVS_NOT_ENOUGH_SPACE || err == ESP_ERR_NVS_NO_FREE_PAGES;
+}
+
+// The 1 KB mirrored log tail is disposable. Dropping it frees a full NVS page.
+static void dropOtaLogTailForSpace() {
+  nvs_handle_t nvs_handle;
+  if (nvs_open("ota", NVS_READWRITE, &nvs_handle) != ESP_OK) {
+    return;
+  }
+  nvs_erase_key(nvs_handle, "ota_log_tail");
+  nvs_erase_key(nvs_handle, "log_tail_len");
+  nvs_commit(nvs_handle);
+  nvs_close(nvs_handle);
+}
+
+static bool writeRollbackSubtype(uint8_t subtype) {
+  esp_err_t err = ESP_FAIL;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    nvs_handle_t nvs_handle;
+    err = nvs_open("ota", NVS_READWRITE, &nvs_handle);
+    if (err != ESP_OK) {
+      Serial.printf("ERROR: NVS open for rollback subtype failed: %s\n", esp_err_to_name(err));
+      return false;
+    }
+
+    err = nvs_set_u8(nvs_handle, NVS_KEY_RB_SUBTYPE, subtype);
+    if (err == ESP_ERR_NVS_TYPE_MISMATCH) {
+      nvs_erase_key(nvs_handle, NVS_KEY_RB_SUBTYPE);
+      err = nvs_set_u8(nvs_handle, NVS_KEY_RB_SUBTYPE, subtype);
+    }
+    if (err == ESP_OK) {
+      err = nvs_set_u8(nvs_handle, "rollback_flag", 0);
+    }
+    if (err == ESP_OK) {
+      err = nvs_commit(nvs_handle);
+    }
+    nvs_close(nvs_handle);
+    if (err == ESP_OK) {
+      return true;
+    }
+    if (attempt == 0 && nvsNeedsSpace(err)) {
+      Serial.printf("WARN: NVS full writing rollback subtype (%s); dropping ota log tail\n",
+                    esp_err_to_name(err));
+      dropOtaLogTailForSpace();
+      continue;
+    }
+    break;
+  }
+  Serial.printf("ERROR: Failed to store rollback subtype: %s\n", esp_err_to_name(err));
+  return false;
+}
+
 // When NVS rollback metadata is missing (esptool flash), seed from the other OTA slot.
 static bool persistRollbackSubtype(uint8_t subtype) {
-  nvs_handle_t nvs_handle;
-  esp_err_t err = nvs_open("ota", NVS_READWRITE, &nvs_handle);
-  if (err != ESP_OK) {
-    return false;
-  }
-  err = nvs_set_u8(nvs_handle, "rollback_subtype", subtype);
-  if (err == ESP_OK) {
-    err = nvs_set_u8(nvs_handle, "rollback_flag", 0);
-  }
-  if (err == ESP_OK) {
-    err = nvs_commit(nvs_handle);
-  }
-  nvs_close(nvs_handle);
-  return err == ESP_OK;
+  return writeRollbackSubtype(subtype);
 }
 
 static bool applyRollbackBootPartition(const esp_partition_t* rollback_partition, String* errorCode) {
@@ -5163,25 +5767,43 @@ static bool applyRollbackBootPartition(const esp_partition_t* rollback_partition
   return true;
 }
 
-static const esp_partition_t* resolveRollbackTargetPartition(bool* usedAlternateOut) {
+static const esp_partition_t* resolveRollbackTargetPartition(bool* usedAlternateOut, bool* alreadyOnTargetOut) {
   const esp_partition_t* running = esp_ota_get_running_partition();
   const esp_partition_t* rollback_partition = NULL;
   uint8_t rollback_subtype = OTA_SUBTYPE_UNSET;
 
+  if (usedAlternateOut != NULL) {
+    *usedAlternateOut = false;
+  }
+  if (alreadyOnTargetOut != NULL) {
+    *alreadyOnTargetOut = false;
+  }
+
   nvs_handle_t nvs_handle;
+  esp_err_t readErr = ESP_ERR_NVS_NOT_FOUND;
   if (nvs_open("ota", NVS_READONLY, &nvs_handle) == ESP_OK) {
-    if (nvs_get_u8(nvs_handle, "rollback_subtype", &rollback_subtype) == ESP_OK) {
+    readErr = nvs_get_u8(nvs_handle, NVS_KEY_RB_SUBTYPE, &rollback_subtype);
+    if (readErr == ESP_OK) {
       rollback_partition = findPartitionBySubtype(rollback_subtype);
     }
     nvs_close(nvs_handle);
+  } else {
+    readErr = ESP_FAIL;
   }
 
-  const esp_partition_t* alternate = findAlternateOtaSlotPartition();
-  if (rollback_partition == NULL || (running != NULL && rollback_partition == running)) {
+  // Saved return slot is the one already running. Do not promote the other image.
+  if (rollback_partition != NULL && running != NULL && rollback_partition == running) {
+    if (alreadyOnTargetOut != NULL) {
+      *alreadyOnTargetOut = true;
+    }
+    Serial.println("Rollback refused: already running the saved return slot");
+    return NULL;
+  }
+
+  if (rollback_partition == NULL) {
+    Serial.printf("Rollback subtype unavailable: %s\n", esp_err_to_name(readErr));
+    const esp_partition_t* alternate = findAlternateOtaSlotPartition();
     if (alternate == NULL) {
-      if (usedAlternateOut != NULL) {
-        *usedAlternateOut = false;
-      }
       return NULL;
     }
     if (usedAlternateOut != NULL) {
@@ -5196,9 +5818,6 @@ static const esp_partition_t* resolveRollbackTargetPartition(bool* usedAlternate
     return alternate;
   }
 
-  if (usedAlternateOut != NULL) {
-    *usedAlternateOut = false;
-  }
   return rollback_partition;
 }
 
@@ -5206,15 +5825,16 @@ bool logOtaRollback(const char* trigger, const char* reason, String* errorCode) 
   Serial.printf("OTA rollback handler (%s)\n", SOFTWARE_VERSION_NUMBER);
   running_partition = esp_ota_get_running_partition();
   bool usedAlternate = false;
-  const esp_partition_t* rollback_partition = resolveRollbackTargetPartition(&usedAlternate);
+  bool alreadyOnTarget = false;
+  const esp_partition_t* rollback_partition = resolveRollbackTargetPartition(&usedAlternate, &alreadyOnTarget);
   if (rollback_partition == NULL) {
     if (errorCode != NULL) {
-      *errorCode = "NO_ROLLBACK_INFO";
+      *errorCode = alreadyOnTarget ? "ALREADY_ON_TARGET" : "NO_ROLLBACK_INFO";
     }
     return false;
   }
   if (usedAlternate) {
-    Serial.println("Rollback: using alternate OTA slot (NVS missing or pointed at current slot)");
+    Serial.println("Rollback: using alternate OTA slot (NVS rollback metadata missing)");
   }
 
   recordOtaRollbackDiag(trigger, reason, rollback_partition);
@@ -5322,19 +5942,16 @@ String buildActivePartitionResponse() {
 // Save rollback information to NVS
 void saveRollbackInfo() {
   running_partition = esp_ota_get_running_partition();
-  nvs_handle_t nvs_handle;
-  esp_err_t err = nvs_open("ota", NVS_READWRITE, &nvs_handle);
-  if (err != ESP_OK) {
-    Serial.println("ERROR: Failed to open NVS for rollback info");
+  if (running_partition == NULL) {
+    Serial.println("ERROR: Rollback info not stored: running partition unknown");
     return;
   }
 
-  if (running_partition != NULL) {
-    nvs_set_u8(nvs_handle, "rollback_subtype", running_partition->subtype);
+  const uint8_t subtype = running_partition->subtype;
+  if (!writeRollbackSubtype(subtype)) {
+    Serial.printf("ERROR: Rollback info not stored: subtype=%u\n", (unsigned)subtype);
+    return;
   }
-  nvs_set_u8(nvs_handle, "rollback_flag", 0);
-  nvs_commit(nvs_handle);
-  nvs_close(nvs_handle);
 
   OtaDiagStore diag;
   loadOtaDiag(diag);
@@ -5347,8 +5964,7 @@ void saveRollbackInfo() {
   diag.session_md5_prefix[3] = expected_md5[3];
   saveOtaDiag(diag);
 
-  Serial.printf("Rollback info saved: subtype=%u\n",
-                running_partition != NULL ? (unsigned)running_partition->subtype : 0U);
+  Serial.printf("Rollback info saved: subtype=%u\n", (unsigned)subtype);
 }
 
 // Check for boot failures and rollback if needed
@@ -5374,16 +5990,21 @@ void checkBootFailure() {
 bool rollbackOTAUpdateWithReason(String* errorCode) {
   Serial.println("Attempting OTA rollback...");
   bool usedAlternate = false;
-  const esp_partition_t* rollback_partition = resolveRollbackTargetPartition(&usedAlternate);
+  bool alreadyOnTarget = false;
+  const esp_partition_t* rollback_partition = resolveRollbackTargetPartition(&usedAlternate, &alreadyOnTarget);
   if (rollback_partition == NULL) {
-    Serial.println("ERROR: No rollback partition available");
+    if (alreadyOnTarget) {
+      Serial.println("ERROR: Already running the saved rollback slot");
+    } else {
+      Serial.println("ERROR: No rollback partition available");
+    }
     if (errorCode != NULL) {
-      *errorCode = "NO_ROLLBACK_INFO";
+      *errorCode = alreadyOnTarget ? "ALREADY_ON_TARGET" : "NO_ROLLBACK_INFO";
     }
     return false;
   }
   if (usedAlternate) {
-    Serial.println("Rollback: using alternate OTA slot (NVS missing or pointed at current slot)");
+    Serial.println("Rollback: using alternate OTA slot (NVS rollback metadata missing)");
   }
   return applyRollbackBootPartition(rollback_partition, errorCode);
 }
@@ -6042,6 +6663,45 @@ bool trimErrorLogToSize(size_t targetBytes) {
   return true;
 }
 
+static const char* LOG_NVS_NAMESPACE = "log";
+static const char* LOG_NVS_BOOT_COUNT_KEY = "boot_count";
+
+// Lifetime full-boot count. Survives power loss. Not incremented on the fan-duty
+// timer path that returns to sleep before initErrorLog().
+static uint32_t nextPersistentBootCount() {
+  nvs_handle_t nvsHandle;
+  esp_err_t err = nvs_open(LOG_NVS_NAMESPACE, NVS_READWRITE, &nvsHandle);
+  if (err != ESP_OK) {
+    Serial.printf("WARN: boot count NVS open failed: %s\n", esp_err_to_name(err));
+    return 0;
+  }
+
+  uint32_t count = 0;
+  err = nvs_get_u32(nvsHandle, LOG_NVS_BOOT_COUNT_KEY, &count);
+  if (err == ESP_ERR_NVS_NOT_FOUND) {
+    count = 0;
+  } else if (err != ESP_OK) {
+    Serial.printf("WARN: boot count NVS read failed: %s\n", esp_err_to_name(err));
+    nvs_close(nvsHandle);
+    return 0;
+  }
+
+  if (count < 0xFFFFFFFFu) {
+    count++;
+  }
+
+  err = nvs_set_u32(nvsHandle, LOG_NVS_BOOT_COUNT_KEY, count);
+  if (err == ESP_OK) {
+    err = nvs_commit(nvsHandle);
+  }
+  nvs_close(nvsHandle);
+  if (err != ESP_OK) {
+    Serial.printf("WARN: boot count NVS write failed: %s\n", esp_err_to_name(err));
+    return 0;
+  }
+  return count;
+}
+
 void logBootStatus() {
   esp_reset_reason_t resetReason = esp_reset_reason();
   const char* reasonStr = resetReasonToString(resetReason);
@@ -6053,6 +6713,13 @@ void logBootStatus() {
                 (unsigned)getErrorLogFileSize());
   if (errorLogInitialized && isAbnormalResetReason(resetReason)) {
     logError("boot_status", (int)resetReason, msg, false);
+  }
+  if (errorLogInitialized) {
+    uint32_t bootCount = nextPersistentBootCount();
+    char wakeMsg[80];
+    snprintf(wakeMsg, sizeof(wakeMsg), "reason=%s,code=%d,boot=%u",
+             reasonStr, (int)resetReason, (unsigned)bootCount);
+    logError("wake", (int)resetReason, wakeMsg, false);
   }
 }
 
@@ -6173,7 +6840,21 @@ void initTaskWatchdog() {
   if (taskWatchdogInitialized) {
     return;
   }
-  initTaskWatchdogCore();
+  for (uint8_t attempt = 1; attempt <= TASK_WDT_INIT_MAX_ATTEMPTS; attempt++) {
+    initTaskWatchdogCore();
+    if (taskWatchdogInitialized) {
+      if (attempt > 1) {
+        Serial.printf("Task watchdog enabled after retry (attempt %u/%u)\n",
+                      (unsigned)attempt, (unsigned)TASK_WDT_INIT_MAX_ATTEMPTS);
+      }
+      return;
+    }
+    Serial.printf("WARNING: TWDT boot init failed (attempt %u/%u)\n",
+                  (unsigned)attempt, (unsigned)TASK_WDT_INIT_MAX_ATTEMPTS);
+    if (attempt < TASK_WDT_INIT_MAX_ATTEMPTS) {
+      delay(TASK_WDT_INIT_RETRY_DELAY_MS);
+    }
+  }
 }
 
 void disableTaskWatchdog() {
@@ -6199,10 +6880,45 @@ void reinitTaskWatchdog() {
 }
 
 void ensureTaskWatchdogForFlush() {
-  if (!taskWatchdogInitialized || taskWatchdogPendingFlushReinit) {
-    reinitTaskWatchdog();
-    taskWatchdogPendingFlushReinit = false;
+  if (taskWatchdogInitialized && !taskWatchdogPendingFlushReinit) {
+    return;
   }
+
+  for (uint8_t attempt = 1; attempt <= TASK_WDT_INIT_MAX_ATTEMPTS; attempt++) {
+    reinitTaskWatchdog();
+    // Only clear pending when re-init left the loop task subscribed.
+    // A failed re-init must not look healthy by clearing the flag alone.
+    if (taskWatchdogInitialized &&
+        taskWatchdogLoopHandle != NULL &&
+        taskWatchdogLoopHandle == xTaskGetCurrentTaskHandle() &&
+        esp_task_wdt_status(taskWatchdogLoopHandle) == ESP_OK) {
+      taskWatchdogPendingFlushReinit = false;
+      if (attempt > 1) {
+        Serial.printf("Task watchdog ready for flush after retry (attempt %u/%u)\n",
+                      (unsigned)attempt, (unsigned)TASK_WDT_INIT_MAX_ATTEMPTS);
+      }
+      return;
+    }
+    Serial.printf("WARNING: TWDT flush re-init failed (attempt %u/%u)\n",
+                  (unsigned)attempt, (unsigned)TASK_WDT_INIT_MAX_ATTEMPTS);
+    if (attempt < TASK_WDT_INIT_MAX_ATTEMPTS) {
+      delay(TASK_WDT_INIT_RETRY_DELAY_MS);
+    }
+  }
+}
+
+bool isTaskWatchdogHealthy() {
+  if (!taskWatchdogInitialized) {
+    return false;
+  }
+  if (taskWatchdogPendingFlushReinit) {
+    return false;
+  }
+  if (taskWatchdogLoopHandle == NULL ||
+      taskWatchdogLoopHandle != xTaskGetCurrentTaskHandle()) {
+    return false;
+  }
+  return esp_task_wdt_status(taskWatchdogLoopHandle) == ESP_OK;
 }
 
 const char* getTaskWatchdogStatusString() {
@@ -6278,6 +6994,16 @@ void updateHeaterSessionRtc() {
 
 void checkHeaterRuntimeSafety() {
   if (ERROR_CODE != 0) {
+    return;
+  }
+
+  if (isFlushing &&
+      isHardwareLikelyDisconnectedForUserAction() &&
+      isHardwareLikelyDisconnectedForUserAction()) {
+    Serial.println("Heater runtime safety: main thermistor disconnected during flush");
+    ERROR_CODE = THERMISTOR_DISCONNECTED_ERROR_CODE;
+    stopEverything();
+    LEDErrorCode(THERMISTOR_DISCONNECTED_ERROR_CODE);
     return;
   }
 
@@ -6393,6 +7119,7 @@ void initCorePlatformServices() {
   logBootTiming("devmode_load_start");
   loadDevModeSetting();
   logBootTiming("devmode_load_done");
+  loadFanDutySetting();
   loadMotorHomingDeferredFromNvs();
   logBootTiming("hw_matrix_start");
   initializeHardwareMatrix();
@@ -6523,12 +7250,20 @@ void setup() {
 
   esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
   bool wokeFromDeepSleep = (wakeCause == ESP_SLEEP_WAKEUP_EXT0);
+  if (wakeCause == ESP_SLEEP_WAKEUP_TIMER && fanDutyTimerWakeContinueSleep()) {
+    return;
+  }
+  if (wakeCause == ESP_SLEEP_WAKEUP_TIMER) {
+    wokeFromDeepSleep = true;
+  }
 
   releaseFanPinsFromDeepSleepHold();
   pinMode(sealerFanPwr, OUTPUT);
   pinMode(sealerFanReverse, OUTPUT);
   ledcAttach(sealerFanPWM, FAN_PWM_FREQ, FAN_PWM_RESOLUTION);
   setFanSpeed(0);
+  pinMode(auxFanPin, OUTPUT);
+  applyAuxFanOutput(rtcFanScheduleValid && rtcFanOutputOn);
   initHeaterGpioSafe();
   initHeaterPwm();
   logBootCheckpoint("gpio_safe");
@@ -6569,8 +7304,6 @@ void setup() {
     old_device_connect = false;
     serial_streaming_enabled = false;
     bleEnabled = true;
-    bleStartupTime = millis();
-    bleIdleStartTime = millis();
     Serial.println("=== MEMORY BEFORE BLE SERVER SETUP (WAKE) ===");
     Serial.printf("Free heap: %d bytes\n", ESP.getFreeHeap());
     Serial.printf("Largest free block: %d bytes\n", ESP.getMaxAllocHeap());
@@ -6634,8 +7367,8 @@ void setup() {
   circleLeds();
   Serial.println("LED startup test complete");
 
-  bleStartupTime = millis();
-  bleIdleStartTime = millis();
+  bleEnabled = true;
+  // BLE stays on while awake; radio is only torn down for deep sleep / explicit restart.
   Serial.println("=== MEMORY BEFORE BLE SERVER SETUP ===");
   Serial.printf("Free heap: %d bytes\n", ESP.getFreeHeap());
   Serial.printf("Largest free block: %d bytes\n", ESP.getMaxAllocHeap());
@@ -6657,9 +7390,9 @@ void setup() {
   sendSerialToBLE("Min free heap: " + String(ESP.getMinFreeHeap()) + " bytes");
 
   if (devModeEnabled) {
-    Serial.println("DEV mode is ON: BLE stays enabled and inactivity sleep is disabled.");
+    Serial.println("DEV mode is ON: inactivity deep sleep is disabled.");
   } else {
-    Serial.println("DEV mode is OFF: BLE timeout and inactivity sleep are active.");
+    Serial.println("DEV mode is OFF: inactivity deep sleep is active.");
   }
 
   enableM12Drivers();
@@ -6690,7 +7423,8 @@ void setup() {
 }
 
 void loop() {
-  
+  pollUsbTestCommands();
+
   if (lastActivityMillis == 0) {
     lastActivityMillis = millis();
   }
@@ -6731,12 +7465,6 @@ void loop() {
   if (g_trustState == TRUST_STATE_WAITING) {
     slowCircleLeds();
   }
-  
-  // Keep BLE alive while serial streaming or flush is active. When idle (not streaming),
-  // allow timeout after BLE_TIMEOUT even if a client remains connected.
-  if (serial_streaming_enabled || isFlushing) {
-    bleIdleStartTime = millis();
-  }
 
   // Post-wake advertising guard: re-kick advertising if it stalled after deep-sleep wake
   if (bleEnabled && bleWakeGuardUntil > 0 && millis() < bleWakeGuardUntil && !is_device_connected) {
@@ -6753,37 +7481,15 @@ void loop() {
     bleWakeGuardUntil = 0;
   }
 
-  // Check for BLE timeout during idle (no serial streaming) - never shut down during OTA transfer.
-  if (!devModeEnabled && bleEnabled && !otaTransferInProgress() && !serial_streaming_enabled && !isFlushing &&
-      (millis() - bleIdleStartTime > BLE_TIMEOUT)) {
-    Serial.println("BLE shutting down after 10 minutes to save power");
-    SerialBLE_println("BLE shutting down after 10 minutes to save power");
-
-    shutdownBleForPowerDown("ble_idle_timeout");
-    dualButtonHoldActive = false; // Reset hold timer when BLE shuts down
-    Serial.println("BLE disabled - manually restart device to re-enable");
-    // Continue with control panel operations even when BLE is disabled
-  }
+  // BLE stays on while awake; only deep sleep tears down the radio (see inactivity_deep_sleep).
   
   // BLE-specific operations - only run if BLE is enabled and OTA is not active
   if (bleEnabled && !otaEnabled) {
-    if (!is_device_connected) {
-    //Serial.println("hi");
-  } else {
-    // Send periodic status when connected
-    static unsigned long lastStatusPrint = 0;
-    if (millis() - lastStatusPrint > 5000) { // Every 5 seconds
-      lastStatusPrint = millis();
-      Serial.println("BLE Connected - System Running");
-      SerialBLE_print("System Status: Running - " + String(millis() / 1000) + "s");
-      yield();  // Space between rapid BLE notifies to avoid LoadProhibited
-      String motorFaultStatus = "Motor Fault Status: " + buildMotorFaultStatusSnapshot();
-      Serial.println(motorFaultStatus);
-      SerialBLE_print(motorFaultStatus);
-    }
-  }
   if (!is_device_connected && old_device_connect) {
-    delay(500);
+    // Idle settle only. A flush must keep servicing heater and LED repaint.
+    if (!flushOwnsControlPanelLeds()) {
+      delay(500);
+    }
     blue_server->startAdvertising();
     old_device_connect = is_device_connected;
   }
@@ -6805,7 +7511,10 @@ void loop() {
     sendSerialToBLE("EEPROM wake alert ended. Normal operation resumed");
   }
 
-  updateMotorHoming();
+  updateM1JamReverse();
+  if (!m1JamReverseActive) {
+    updateMotorHoming();
+  }
   tryStartDeferredHomingIfReady();
   updateHeaterSessionRtc();
   checkHeaterRuntimeSafety();
@@ -6816,6 +7525,12 @@ void loop() {
   bool button2Pressed = readControlPanelButton2();
   bool bothButtonsPressedNow = button1Pressed && button2Pressed;
   bool flushCancelInputActive = readFlushCancelInput(button1Pressed, button2Pressed);
+  bool flushCancelConfirmed = false;
+  if (isFlushing && flushStep != FLUSH_STEP_CANCEL_COOL) {
+    flushCancelConfirmed = noteFlushCancelSample(bothButtonsPressedNow || flushCancelInputActive);
+  } else if (!isFlushing) {
+    flushCancelConfirmSamples = 0;
+  }
   if (button1Pressed || button2Pressed || flushCancelInputActive) {
     lastActivityMillis = millis();
   }
@@ -6826,9 +7541,7 @@ void loop() {
     factoryRollbackHoldWarned = false;
     if (batteryDisplayMode) {
       batteryDisplayMode = false;
-      for (int i = 0; i < totalLeds; i++) {
-        mcp_digitalWrite(getLedPin(i), LOW);
-      }
+      clearControlPanelLedsIfIdle();
     }
   }
 
@@ -6844,17 +7557,33 @@ void loop() {
   } else if (bothButtonsPressedNow && !bothButtonsPressed && !otaEnabled) {
     lastDualButtonEdgeMillis = millis();
     bothButtonsReleaseStartMillis = 0;
-    if (isDeviceIdleForDualButton()) {
-      SerialBLE_println("Both buttons pressed - Stopping all operations and displaying battery charge level");
-
-      stopEverything();
+    if (isFlushing) {
+      if (flushCancelConfirmed) {
+        bool continueFlushRecovery = acceptFlushCancel(button1Pressed, button2Pressed);
+        bothButtonsPressed = true;
+        flushCancelConfirmSamples = 0;
+        feedTaskWatchdog();
+        delay(1);
+        if (!continueFlushRecovery) {
+          return;
+        }
+      }
+    } else {
+      SerialBLE_println("Both buttons pressed - displaying battery charge level");
 
       button1WasPressed = button1Pressed;
       button2WasPressed = button2Pressed;
       button1Held = false;
       button1DelayActive = false;
       button2DelayActive = false;
+      // Hold-to-run feed must end before the battery load test. Leaving M2
+      // spinning stacks the auger on the heater sag test, and the single-button
+      // chain below never sees the release, so the feed cannot be stopped.
+      stopManualFeed();
+      setFanSpeed(0);
+      fanRunning = false;
       button2FeedStarted = false;
+      button2DisconnectAlertedForCurrentPress = false;
 
       bothButtonsPressed = true;
       batteryDisplayMode = true;
@@ -6866,28 +7595,6 @@ void loop() {
       batteryDisplayStartTime = millis();
       chargeLedFlashLastMs = 0;
       chargeLedFlashOn = true;
-    } else if (isFlushing) {
-      bool continueFlushRecovery = acceptFlushCancel(button1Pressed, button2Pressed);
-      bothButtonsPressed = true;
-      feedTaskWatchdog();
-      delay(1);
-      if (!continueFlushRecovery) {
-        return;
-      }
-    } else {
-      SerialBLE_println("Both buttons pressed - stopping active operations");
-      stopEverything();
-
-      button1WasPressed = button1Pressed;
-      button2WasPressed = button2Pressed;
-      button1Held = false;
-      button1DelayActive = false;
-      button2DelayActive = false;
-      button2FeedStarted = false;
-
-      bothButtonsPressed = true;
-      dualButtonHoldActive = false;
-      batteryDisplayMode = false;
     }
   } else if (bothButtonsPressedNow && bothButtonsPressed && !otaEnabled) {
     unsigned long currentMillis = millis();
@@ -6900,21 +7607,19 @@ void loop() {
           batteryDisplayMode = false;
           bothButtonsPressed = false;
           factoryRollbackHoldWarned = false;
-          for (int i = 0; i < totalLeds; i++) {
-            mcp_digitalWrite(getLedPin(i), LOW);
-          }
+          clearControlPanelLedsIfIdle();
         } else if (holdMs >= DUAL_BUTTON_DEV_HOLD_MS && !factoryRollbackHoldWarned) {
           factoryRollbackHoldWarned = true;
           Serial.println("DEV on dual hold 10s: factory rollback warning (hold 20s total)");
           sendSerialToBLE("DEV_MODE_FACTORY_HOLD_WARN");
           trustDoubleBeep();
-          for (int i = 0; i < totalLeds; i++) {
-            mcp_digitalWrite(getLedPin(i), HIGH);
-          }
-          feedTaskWatchdog();
-          delay(120);
-          for (int i = 0; i < totalLeds; i++) {
-            mcp_digitalWrite(getLedPin(i), LOW);
+          if (!flushOwnsControlPanelLeds()) {
+            for (int i = 0; i < totalLeds; i++) {
+              mcp_digitalWrite(getLedPin(i), HIGH);
+            }
+            feedTaskWatchdog();
+            delay(120);
+            clearControlPanelLedsIfIdle();
           }
         }
       } else if (holdMs >= DUAL_BUTTON_DEV_HOLD_MS) {
@@ -6929,9 +7634,7 @@ void loop() {
         batteryDisplayMode = false;
         bothButtonsPressed = false;
         factoryRollbackHoldWarned = false;
-        for (int i = 0; i < totalLeds; i++) {
-          mcp_digitalWrite(getLedPin(i), LOW);
-        }
+        clearControlPanelLedsIfIdle();
       }
     }
   } else if (!bothButtonsPressedNow) {
@@ -6957,20 +7660,19 @@ void loop() {
        (isCharging ? BATTERY_DISPLAY_CHARGING_MS : BATTERY_DISPLAY_MS))) {
     batteryDisplayMode = false;
     batteryChargeFlashLedIndex = -1;
-    for (int i = 0; i < totalLeds; i++) {
-      mcp_digitalWrite(getLedPin(i), LOW);
-    }
+    clearControlPanelLedsIfIdle();
   }
 
   if (isFlushing) {
     if (flushStep == FLUSH_STEP_CANCEL_COOL) {
       // Cancel recovery cooling in progress; ignore further cancel presses.
     } else if (bothButtonsPressedNow) {
-      // Dual-button cancel handled above (bypasses flushCancelArmed).
+      // Dual-button cancel handled above once two samples confirm it.
     } else if (!flushCancelInputActive) {
       flushCancelArmed = true;
-    } else if (flushCancelArmed) {
+    } else if (flushCancelArmed && flushCancelConfirmed) {
       bool continueFlushRecovery = acceptFlushCancel(button1Pressed, button2Pressed);
+      flushCancelConfirmSamples = 0;
       feedTaskWatchdog();
       delay(1);
       if (!continueFlushRecovery) {
@@ -7018,8 +7720,22 @@ void loop() {
             playHardwareNotConnectedAlert();
             button1DisconnectAlertedForCurrentPress = true;
           }
+        } else if (digitalRead(microswitchOpenPin) != LOW) {
+          if (!button1DisconnectAlertedForCurrentPress) {
+            Serial.println("Flush blocked: mechanism not in open state");
+            SerialBLE_println("Flush blocked: mechanism not in open state");
+            button1DisconnectAlertedForCurrentPress = true;
+          }
         } else {
           if (!isFlushAllowedByBattery(true)) {
+            if (batteryAdcReadFailed) {
+              logFlushAbortedBatteryAdc("flush_button");
+              showBatteryLevelFeedback(batteryAssessment.usablePercent, false);
+              button1DisconnectAlertedForCurrentPress = true;
+              button1Held = false;
+              button1DelayActive = false;
+              return;
+            }
             char blockMsg[96];
             snprintf(blockMsg, sizeof(blockMsg),
                      "Flush blocked: usable=%d%% threshold=%d%% vIdle=%.2f vLoad=%.2f",
@@ -7037,7 +7753,28 @@ void loop() {
             return;
           }
 
+          if (isBlockingFlushError(ERROR_CODE)) {
+            if (!button1DisconnectAlertedForCurrentPress) {
+              char blockMsg[48];
+              snprintf(blockMsg, sizeof(blockMsg), "Flush blocked: error_code=%d", ERROR_CODE);
+              Serial.println(blockMsg);
+              SerialBLE_println(blockMsg);
+              logFlushEvent("flush_event", ERROR_CODE, "blocked_latched_error", true);
+              displayErrorCodeLeds(ERROR_CODE);
+              button1DisconnectAlertedForCurrentPress = true;
+            }
+            button1Held = false;
+            button1DelayActive = false;
+            return;
+          }
+
           cutBag = true;
+          if (usbTestButton1) {
+            // Drop the simulated hold once the flush is committed so the next
+            // loop does not treat it as a cancel.
+            usbTestButton1 = false;
+            Serial.println("BUTTON:1:0");
+          }
           SerialBLE_println("Cut Bag mode enabled!");
           Serial.printf("DEBUG: cutBag set to true, hold time: %lu ms\n", millis() - button1HoldStartTime);
           flushStartLEDAnimation();
@@ -7048,11 +7785,13 @@ void loop() {
           // Calculate sequence timing and reset LED state (countdown from full bar)
           calculateSequenceTiming();
           ledIndex = totalLeds - 1;
+          controlPanelLedShadow = ledShadowThroughIndex(ledIndex);
           clockwise = true;
           ledLastUpdateMillis = millis();
           
           flushStep = 0;
           isFlushing = true;
+          applyAuxFanOutput(true);
           logFlushEvent("flush_event", 0, "start", false);
           flushCancelArmed = false;
           button1Held = false;
@@ -7086,6 +7825,7 @@ void loop() {
     /* One sequential else-if chain handling:
     Button2 just pressed → start delay timer
     Button2 pressed and delay passed → start M2 feed ramp and M3 fan
+      (flush-blocking error codes refuse feed and replay the error LEDs)
     Button2 pressed continuously → ramp/hold M2 and animate LEDs
     Button2 just released → stop M2, start fan timer, keep M3 running
     Fan timer active (< fanDuration) → keep M3 running
@@ -7102,7 +7842,20 @@ void loop() {
       // Delay passed while button still pressed - start feed immediately at low speed.
       button2DelayActive = false;
       button2FanStartTime = millis();
-      if (isHardwareLikelyDisconnectedForUserAction()) {
+      if (isBlockingFlushError(ERROR_CODE)) {
+        motors.setM2Speed(0);
+        setFanSpeed(0);
+        fanRunning = false;
+        button2FeedStarted = false;
+        stopManualFeed();
+        if (!button2DisconnectAlertedForCurrentPress) {
+          char blockMsg[48];
+          snprintf(blockMsg, sizeof(blockMsg), "Feed blocked: error_code=%d", ERROR_CODE);
+          SerialBLE_println(blockMsg);
+          displayErrorCodeLeds(ERROR_CODE);
+          button2DisconnectAlertedForCurrentPress = true;
+        }
+      } else if (isHardwareLikelyDisconnectedForUserAction()) {
         if (!button2DisconnectAlertedForCurrentPress) {
           SerialBLE_println("Hardware not connected (thermistor open) - feed blocked");
           playHardwareNotConnectedAlert();
@@ -7133,18 +7886,27 @@ void loop() {
     } else if (!button2Pressed && button2WasPressed
                && millis() - lastDualButtonEdgeMillis < DUAL_BUTTON_EDGE_GUARD_MS) {
       // Ignore spurious release after dual-button stop (MCP read flicker).
-      button2WasPressed = false;
+      stopManualFeed();
+      setFanSpeed(0);
       fanRunning = false;
+      button2FeedStarted = false;
+      button2WasPressed = false;
     } else if (!button2Pressed && button2WasPressed) {
-      // Button 2 just released - stop feed motor, start fan timer
-      SerialBLE_println("Feed Down Released - Stopping feed, starting fan timer");
+      // Button 2 just released. A blocked press must not start the post-feed fan.
+      bool feedBlocked = button2DisconnectAlertedForCurrentPress;
       stopManualFeed();
       button2FeedStarted = false;  // Reset flag for next button press
       button2DisconnectAlertedForCurrentPress = false;
       button2FanStartTime = 0;
-      fanStartTime = millis();  // Start fan timer
-      fanRunning = true;        // Set fan running flag
-      //setFanSpeed(255);  // Keep fan running during timer
+      if (feedBlocked) {
+        setFanSpeed(0);
+        fanRunning = false;
+      } else {
+        SerialBLE_println("Feed Down Released - Stopping feed, starting fan timer");
+        fanStartTime = millis();  // Start fan timer
+        fanRunning = true;        // Set fan running flag
+        //setFanSpeed(255);  // Keep fan running during timer
+      }
     } else if (!button2Pressed && fanRunning && (millis() - fanStartTime < fanDuration * 1000)) {
       // Throttle keep-running status logs to avoid BLE spam in the loop.
       static unsigned long lastFanKeepRunningLog = 0;
@@ -7155,20 +7917,13 @@ void loop() {
       // Fan timer is active - keep M3 running
       //setFanSpeed(255);  // Keep fan running
     } else if (!button2Pressed && fanRunning && (millis() - fanStartTime >= fanDuration * 1000)) {
-      // Fan timer completed - stop fan
+      // Manual-feed fan timer finished. Stop the sealer fan. Aux fan duty is separate.
       SerialBLE_println("b2 not pressed, fan running, time out ");
       Serial.println("Fan timer completed - stopping fan");
-      setFanSpeed(0);  // Stop M3 motor/fan
-      fanRunning = false;  // Clear fan running flag
-    } else {
-      // Default: button not pressed, no active fan - ensure M3 (fan) is stopped
-      // Only if not flushing (flush sequence controls M3 during flush)
-      if (!isFlushing) {
-        setFanSpeed(0);
-        //SerialBLE_println("stopping fan - no conditions met and not flushing");
-        fanRunning = false;
-      }
-      
+      setFanSpeed(0);
+      fanRunning = false;
+    } else if (!isFlushing) {
+      fanRunning = false;
     }
   }  // Close if (!batteryDisplayMode)
   
@@ -7183,13 +7938,38 @@ void loop() {
     button2DisconnectAlertedForCurrentPress = false;
     Serial.println("Button 2 released before delay - cancelled");
   }
-  
+
+  // Battery display and the dual-button latch skip the chain above, and the
+  // wasPressed update below would consume the release. Stop a hold-to-run feed
+  // whenever the feed button is up so M2 cannot stay latched.
+  if (!button2Pressed && (manualFeedActive || button2FeedStarted)) {
+    bool dualGesture = batteryDisplayMode || bothButtonsPressed || bothButtonsPressedNow
+        || (millis() - lastDualButtonEdgeMillis < DUAL_BUTTON_EDGE_GUARD_MS);
+    bool feedBlocked = button2DisconnectAlertedForCurrentPress;
+    stopManualFeed();
+    button2FeedStarted = false;
+    button2DelayActive = false;
+    button2DisconnectAlertedForCurrentPress = false;
+    if (feedBlocked || dualGesture) {
+      setFanSpeed(0);
+      fanRunning = false;
+      SerialBLE_println("Feed stopped - button released outside single-button chain");
+    } else {
+      SerialBLE_println("Feed Down Released - Stopping feed, starting fan timer");
+      fanStartTime = millis();
+      fanRunning = true;
+    }
+  }
+
   button1WasPressed = button1Pressed;
   button2WasPressed = button2Pressed;
 
-  // Inactivity deep sleep: 5 minutes with no activity, wake on GPIO2 (controlPanelWake)
+  serviceFanDutySchedule();
+
+  // Inactivity deep sleep: 5 minutes with no activity, wake on GPIO2 (controlPanelWake).
   // Only enter when wake button is released (HIGH) so pin does not trigger immediate wake.
-  // Fan pins are held LOW for legacy boards where fan power may be bypassed.
+  // Blower is held off. Aux fan (GPIO18) is held at the scheduled level.
+  // A timer wake is armed only when a transition is pending.
   if (!devModeEnabled && !otaEnabled && !batteryDisplayMode && !isFlushing && !motorHomingActive &&
       !mechanismMotorRunning && !fanRunning && !isCharging &&
       (millis() - lastActivityMillis >= INACTIVITY_SLEEP_MS) &&
@@ -7197,7 +7977,6 @@ void loop() {
     heaterOff();
     unsigned long settleStart = millis();
     while (millis() - settleStart < 5000) {
-      setFanSpeed(0);
       motors.setM1Speed(0);
       motors.setM2Speed(0);
       applyHeaterPwmDuty(0);
@@ -7205,11 +7984,7 @@ void loop() {
       delay(10);
     }
 
-    // Deep sleep uses RTC EXT0 wake. GPIO2 is held HIGH by pull-up and wakes when pulled LOW.
-    rtc_gpio_init((gpio_num_t)controlPanelWake);
-    rtc_gpio_pullup_en((gpio_num_t)controlPanelWake);
-    rtc_gpio_pulldown_dis((gpio_num_t)controlPanelWake);
-    esp_sleep_enable_ext0_wakeup((gpio_num_t)controlPanelWake, 0);
+    serviceFanDutySchedule();
     prepareFanPinsForDeepSleep();
     if (getErrorLogFileSize() > LOG_SLEEP_TRIM_TRIGGER) {
       trimErrorLogToSize(LOG_TRIM_TARGET);
@@ -7217,9 +7992,20 @@ void loop() {
     shutdownBleForPowerDown("inactivity_deep_sleep");
     esp_task_wdt_reset();
     clearChargeHistory();
+    enableDeepSleepWakeSources();
     esp_deep_sleep_start();
   }
 
+  // Flush-only: refuse to keep heating/running if loop task is not on the TWDT.
+  // Must run before updateHeaterPID() so PWM is not refreshed while unprotected.
+  if (isFlushing && !isTaskWatchdogHealthy()) {
+    if (ERROR_CODE == 0) {
+      ERROR_CODE = TASK_WDT_UNHEALTHY_ERROR_CODE;
+    }
+    SerialBLE_println("Task WDT unhealthy - stopping flush");
+    stopEverything();
+    LEDErrorCode(ERROR_CODE);
+  }
   if (heaterOn) {
     updateHeaterPID();
     float heaterTemp = (float)heaterInput;
@@ -7251,7 +8037,9 @@ void loop() {
     }
   }
   if (isFlushing) {
-    flushSequence();
+    if (!m1JamReverseActive) {
+      flushSequence();
+    }
     if (isFlushing && flushStep != 13) {
       if (flushCancelRecoveryActive) {
         maintainCancelRecoveryLeds();
@@ -7261,6 +8049,13 @@ void loop() {
     }
   } else if (flushCancelRecoveryActive) {
     maintainCancelRecoveryLeds();
+  }
+  if (pendingIdleLedClear && !flushOwnsControlPanelLeds()) {
+    pendingIdleLedClear = false;
+    clearControlPanelLedsIfIdle();
+  }
+  if (flushOwnsControlPanelLeds()) {
+    paintControlPanelLedShadow();
   }
   
   // Stream serial data to BLE if enabled (only when BLE is active)
@@ -7336,7 +8131,15 @@ void flushSequence() {
     case 0: {
       char preflightMsg[128];
       ensureTaskWatchdogForFlush();
-      ledLastUpdateMillis = millis();
+      if (!isTaskWatchdogHealthy()) {
+        if (ERROR_CODE == 0) {
+          ERROR_CODE = TASK_WDT_UNHEALTHY_ERROR_CODE;
+        }
+        snprintf(preflightMsg, sizeof(preflightMsg), "gate0_fail task_wdt_unhealthy");
+        logPowerTestEvent("flush_preflight", preflightMsg, true);
+        abortFlushPreflight(true);
+        return;
+      }
       maxHeaterWallTimeMs = 0;  // Reset at start of each flush cycle before recomputing once.
       heaterMaxWallAtFlushStart = (ERROR_CODE == 6);
       heaterMaxWallThisFlush = false;
@@ -7344,6 +8147,11 @@ void flushSequence() {
 
       bool flushAllowed = false;
       if (!assessBatteryUsable("flush_preflight", true, &flushAllowed)) {
+        if (batteryAdcReadFailed) {
+          logFlushAbortedBatteryAdc("flush_preflight");
+          abortFlushPreflight(false);
+          return;
+        }
         char reason[96];
         snprintf(reason, sizeof(reason),
                  "gate1_fail usable=%d%% threshold=%d%% vIdle=%.2f vLoad=%.2f",
@@ -7355,6 +8163,11 @@ void flushSequence() {
         return;
       }
       if (!flushAllowed) {
+        if (batteryAdcReadFailed) {
+          logFlushAbortedBatteryAdc("flush_preflight");
+          abortFlushPreflight(false);
+          return;
+        }
         char reason[96];
         snprintf(reason, sizeof(reason),
                  "gate1_fail flush_blocked usable=%d%% threshold=%d%%",
@@ -7499,6 +8312,24 @@ void flushSequence() {
     case 5: {
       if (mechanismMotorRunning && (currentMillis - motorStartMillis > maxOpeningTimeMs()) && ERROR_CODE == 0) {
         SerialBLE_println("Mechanism close timeout in case 5");
+        const bool closeSwLow = (digitalRead(microswitchClosePin) == LOW);
+        const float m1A = readM1Current();
+        const char* cause = "switch_closed_high_current";
+        if (!closeSwLow && m1A > M1_STALL_CURRENT_A) {
+          cause = "jam_stall";
+        } else if (!closeSwLow) {
+          cause = "switch_open_no_stall";
+        } else if (m1A <= M1_STALL_CURRENT_A) {
+          cause = "switch_closed_low_current";
+        }
+        char msg[96];
+        snprintf(msg, sizeof(msg), "case5_timeout close_sw=%d m1A=%.2f cause=%s",
+                 closeSwLow ? 1 : 0, m1A, cause);
+        logError("runtime", 1, msg, false);
+        if (!closeSwLow && m1A > M1_STALL_CURRENT_A) {
+          startM1JamReverse(400);
+          return;
+        }
         ERROR_CODE = 1;
         stopEverything();
         LEDErrorCode(ERROR_CODE);
@@ -7554,8 +8385,8 @@ void flushSequence() {
           case5FeedExecuted = true; // Mark as executed
         }
         
-        // Normal mode: current > 0.5A is acceptable
-        if (m1Current > 0.5) {
+        // Normal mode: stall current at the close switch is the sealed endstop, not a jam
+        if (m1Current > M1_STALL_CURRENT_A) {
           SerialBLE_println("Normal mode: Current > 0.5A confirmed");
         motors.setM1Speed(0);
         setFanSpeed(0);  // Stop M3 motor
@@ -7698,6 +8529,7 @@ void flushSequence() {
         case10FanStarted = false;
         mechanismMotorRunning = true;
         motorStartMillis = millis();
+        m1OpenStallHighSinceMs = 0;
         motors.setM1Speed(-400);
         SerialBLE_print("MOTOR START TIME: ");
         Serial.println(motorStartMillis);
@@ -7729,6 +8561,12 @@ void flushSequence() {
         openSwitchLatched = true;
         motors.setM1Speed(0);
         mechanismMotorRunning = false;
+        m1OpenStallHighSinceMs = 0;
+      } else if (mechanismMotorRunning && ERROR_CODE == 0 &&
+                 isM1OpenStallDetected(motorStartMillis)) {
+        SerialBLE_println("Mechanism open stall in case 8");
+        startM1JamReverse(-400);
+        return;
       }
       if (currentMillis - stepStartMillis >= backupTime * 1000) {
         Serial.println("Stop backing bag up");
@@ -7769,6 +8607,12 @@ void flushSequence() {
         openSwitchLatched = true;
         motors.setM1Speed(0);
         mechanismMotorRunning = false;
+        m1OpenStallHighSinceMs = 0;
+      } else if (mechanismMotorRunning && !openSwitchLatched && ERROR_CODE == 0 &&
+                 isM1OpenStallDetected(motorStartMillis)) {
+        SerialBLE_println("Mechanism open stall in case 10");
+        startM1JamReverse(-400);
+        return;
       }
 
       static int lastSw10Logged = -1;
@@ -7857,6 +8701,7 @@ void flushSequence() {
         setFlushStep(0, false);
         flushCancelArmed = false;
         cutBag = false;  // Reset cutBag for next cycle
+        noteFlushEndedForFanDuty(true);
         lastActivityMillis = millis();  // Restart inactivity/sleep timer at end of flush
         SerialBLE_println("Moving to Case0 from 13 - end of sequence:");
         Serial.println(millis());
@@ -7975,7 +8820,15 @@ void stopManualFeed() {
   manualFeedStartMillis = 0;
   manualFeedLastSpeed = 0;
   motors.setM2Speed(0);
-  resetFeedButtonLeds();
+  // Battery readout and flush own the panel LEDs. Clearing them here wiped the
+  // charge display when feed was cancelled by the other button.
+  if (batteryDisplayMode || flushOwnsControlPanelLeds()) {
+    feedLedPatternActive = false;
+    feedLedLastUpdateMillis = 0;
+    feedLedHeadIndex = 0;
+  } else {
+    resetFeedButtonLeds();
+  }
 }
 
 void updateManualFeedRamp() {
@@ -7999,6 +8852,9 @@ void updateManualFeedRamp() {
 
 // Slow circle LED animation for OTA mode (continuous, slow)
 void slowCircleLeds() {
+  if (flushOwnsControlPanelLeds()) {
+    return;
+  }
   unsigned long currentMillis = millis();
   if (currentMillis - slowCircleLastUpdate >= SLOW_CIRCLE_INTERVAL) {
     slowCircleLastUpdate = currentMillis;
@@ -8112,7 +8968,6 @@ void abortOtaSessionAndDisconnect(const char* reasonCode) {
     BLEDevice::startAdvertising();
   }
   bleEnabled = true;
-  bleIdleStartTime = millis();
   lastActivityMillis = millis();
 
   Serial.println("OTA aborted — BLE advertising restarted for normal connection");
@@ -8406,8 +9261,6 @@ void restartBLEServer() {
   BLEDevice::startAdvertising();
   
   bleEnabled = true;
-  bleStartupTime = millis();
-  bleIdleStartTime = millis();
   is_device_connected = false;
   serial_streaming_enabled = false;
   
@@ -8415,6 +9268,9 @@ void restartBLEServer() {
 }
 
 float readTemperature() {
+  if (testModeEnabled && usbTempOverride) {
+    return usbTempC;
+  }
   int analogValue = analogRead(thermistorPin);
   //SerialBLE_print("analog temperature value:");
   //SerialBLE_println(analogValue);
@@ -8443,13 +9299,43 @@ float readMainThermistorResistanceOhms() {
 }
 
 bool isHardwareLikelyDisconnectedForUserAction() {
+  if (testModeEnabled && usbThermOpen) {
+    return true;
+  }
   return readMainThermistorResistanceOhms() > HARDWARE_DISCONNECT_RESISTANCE_OHMS;
 }
 
-void maintainCancelRecoveryLeds() {
-  for (int i = 0; i < totalLeds; i++) {
-    mcp_digitalWrite(getLedPin(i), HIGH);
+uint16_t ledShadowThroughIndex(int highestOnIndex) {
+  uint16_t mask = 0;
+  if (highestOnIndex < 0) {
+    return 0;
   }
+  int last = highestOnIndex;
+  if (last >= totalLeds) {
+    last = totalLeds - 1;
+  }
+  for (int i = 0; i <= last; i++) {
+    int pin = getLedPin(i);
+    if (pin >= 0 && pin < 16) {
+      mask |= (uint16_t)1u << pin;
+    }
+  }
+  return mask;
+}
+
+uint16_t ledShadowAllOn() {
+  return ledShadowThroughIndex(totalLeds - 1);
+}
+
+void paintControlPanelLedShadow() {
+  if (!mcpInitialized) {
+    return;
+  }
+  mcp.writeGPIOAB(controlPanelLedShadow);
+}
+
+void maintainCancelRecoveryLeds() {
+  controlPanelLedShadow = ledShadowAllOn();
 }
 
 void playHardwareNotConnectedAlert() {
@@ -8486,13 +9372,34 @@ static int cmpUint32(const void* a, const void* b) {
   return (va > vb) - (va < vb);
 }
 
-static void readAdcAveraged(int pin, float* outAdc, float* outMvCal) {
+static bool readBatteryAdcAveraged(int pin, float* outAdc, float* outMvCal, int* outFailedMv) {
   uint32_t adcSamples[ADC_AVG_SAMPLES];
   uint32_t mvSamples[ADC_AVG_SAMPLES];
+  int failedMv = 0;
 
   for (int i = 0; i < ADC_AVG_SAMPLES; i++) {
     adcSamples[i] = (uint32_t)analogRead(pin);
-    mvSamples[i] = analogReadMilliVolts(pin);
+    // Arduino-ESP32 returns 0 when calibrated oneshot fails.
+    uint32_t mv = (uint32_t)analogReadMilliVolts(pin);
+    mvSamples[i] = mv;
+    if (mv == 0) {
+      failedMv++;
+    }
+  }
+
+  if (outFailedMv) {
+    *outFailedMv = failedMv;
+  }
+
+  // Too many exact ADC mV failures: do not produce a trusted average.
+  if (failedMv > ADC_AVG_TRIM) {
+    if (outAdc) {
+      *outAdc = 0.0f;
+    }
+    if (outMvCal) {
+      *outMvCal = 0.0f;
+    }
+    return false;
   }
 
   qsort(adcSamples, ADC_AVG_SAMPLES, sizeof(uint32_t), cmpUint32);
@@ -8509,8 +9416,24 @@ static void readAdcAveraged(int pin, float* outAdc, float* outMvCal) {
     mvSum += mvSamples[i];
   }
 
-  *outAdc = (float)adcSum / (float)count;
-  *outMvCal = (float)mvSum / (float)count;
+  if (outAdc) {
+    *outAdc = (float)adcSum / (float)count;
+  }
+  if (outMvCal) {
+    *outMvCal = (float)mvSum / (float)count;
+  }
+  return true;
+}
+
+static void logBatteryAdcFailRateLimited(int failedMvReads) {
+  unsigned long now = millis();
+  if (lastBatteryAdcFailLogMs != 0 &&
+      (now - lastBatteryAdcFailLogMs) < BATT_ADC_FAIL_LOG_INTERVAL_MS) {
+    return;
+  }
+  lastBatteryAdcFailLogMs = now;
+  Serial.printf("BATTERY_ADC_FAIL pin=%d failed=%d/%d\n",
+                batteryVoltagePin, failedMvReads, ADC_AVG_SAMPLES);
 }
 
 static float batteryVoltageFromMvCal(float mvCal) {
@@ -8524,17 +9447,101 @@ static float batteryVoltageFromMvCal(float mvCal) {
   return vRaw + (12.6f - vAtFull);
 }
 
-float sampleBatteryVoltage(float* outAdc, float* outMvCal) {
+bool sampleBatteryVoltage(BatteryVoltageSample* out) {
+  if (!out) {
+    return false;
+  }
+  out->voltage = NAN;
+  out->adc = 0.0f;
+  out->mvCal = 0.0f;
+  out->failedMvReads = 0;
+  out->valid = false;
+
   float adc = 0.0f;
   float mvCal = 0.0f;
-  readAdcAveraged(batteryVoltagePin, &adc, &mvCal);
+  int failedMv = 0;
+  if (!readBatteryAdcAveraged(batteryVoltagePin, &adc, &mvCal, &failedMv)) {
+    out->failedMvReads = failedMv;
+    logBatteryAdcFailRateLimited(failedMv);
+    return false;
+  }
+
+  out->adc = adc;
+  out->mvCal = mvCal;
+  out->failedMvReads = failedMv;
+  out->voltage = batteryVoltageFromMvCal(mvCal);
+  out->valid = true;
+  return true;
+}
+
+float sampleBatteryVoltage(float* outAdc, float* outMvCal) {
+  BatteryVoltageSample sample;
+  sampleBatteryVoltage(&sample);
   if (outAdc) {
-    *outAdc = adc;
+    *outAdc = sample.adc;
   }
   if (outMvCal) {
-    *outMvCal = mvCal;
+    *outMvCal = sample.mvCal;
   }
-  return batteryVoltageFromMvCal(mvCal);
+  return sample.valid ? sample.voltage : NAN;
+}
+
+// Retry an invalid 32-sample batch up to BATT_ADC_READ_ATTEMPTS times.
+// Keeps heater duty as-is during loaded retries (caller owns PWM).
+static bool readBatteryVoltageWithRetry(float* outVoltage, const char* stage) {
+  batteryAdcReadFailed = false;
+  batteryAdcFailStage[0] = '\0';
+
+  for (int attempt = 1; attempt <= BATT_ADC_READ_ATTEMPTS; attempt++) {
+    BatteryVoltageSample sample;
+    if (sampleBatteryVoltage(&sample) && sample.valid) {
+      if (outVoltage) {
+        *outVoltage = sample.voltage;
+      }
+      return true;
+    }
+
+    Serial.printf("BATTERY_ADC_RETRY stage=%s attempt=%d/%d failed=%d/%d\n",
+                  stage ? stage : "unknown",
+                  attempt,
+                  BATT_ADC_READ_ATTEMPTS,
+                  sample.failedMvReads,
+                  ADC_AVG_SAMPLES);
+    feedTaskWatchdog();
+    if (attempt < BATT_ADC_READ_ATTEMPTS) {
+      wdtSafeDelay(BATT_ADC_RETRY_DELAY_MS);
+    }
+  }
+
+  batteryAdcReadFailed = true;
+  if (stage && stage[0]) {
+    snprintf(batteryAdcFailStage, sizeof(batteryAdcFailStage), "%s", stage);
+  } else {
+    snprintf(batteryAdcFailStage, sizeof(batteryAdcFailStage), "unknown");
+  }
+  if (outVoltage) {
+    *outVoltage = NAN;
+  }
+  return false;
+}
+
+static void markBatteryAssessAdcUnavailable() {
+  applyHeaterPwmDuty(0);
+  batteryAssessment.inProgress = false;
+  batteryAssessment.stepCount = 0;
+  batteryAssessment.assessPassed = false;
+  batteryAssessment.flushAllowed = false;
+  batteryAssessment.lastAssessMs = millis();
+}
+
+void logFlushAbortedBatteryAdc(const char* tag) {
+  char msg[128];
+  snprintf(msg, sizeof(msg),
+           "flush_aborted:battery_adc_read_failed stage=%s attempts=%d",
+           batteryAdcFailStage[0] ? batteryAdcFailStage : "unknown",
+           BATT_ADC_READ_ATTEMPTS);
+  // Persist + Serial + BLE serial via existing power-test logger.
+  logPowerTestEvent(tag && tag[0] ? tag : "flush", msg, true, true);
 }
 
 void clearChargeHistory() {
@@ -8655,8 +9662,12 @@ void updateChargingDetection() {
   }
   lastChargeSampleMs = now;
 
-  float mvCal = 0.0f;
-  sampleBatteryVoltage(nullptr, &mvCal);
+  BatteryVoltageSample sample;
+  if (!sampleBatteryVoltage(&sample) || !sample.valid) {
+    // Skip charge history / full-anchor learning on invalid ADC batches.
+    return;
+  }
+  float mvCal = sample.mvCal;
 
   if (hasLastChargeMv && (lastChargeMv - mvCal) >= CHARGE_DROP_RESET_MV) {
     clearChargeHistory();
@@ -8986,16 +9997,16 @@ void onIdleBattMvSample(float mvCal, unsigned long now) {
     return;
   }
 
+  // Compare the unpadded mean to the stored anchor (the anchor already includes the pad).
   const float candidate = mean;
   float delta = candidate - vFullMv;
   if (!(delta > LEARN_MIN_DELTA_MV)) {
     return;
   }
 
-  float stepCap = FULL_SLOW_STEP_MV;
-  float step = delta < stepCap ? delta : stepCap;
+  // Stable mean cleared the stored anchor: store it plus the noise pad, in one step.
   float oldV = vFullMv;
-  float next = vFullMv + step;
+  float next = candidate + LEARN_ANCHOR_PAD_MV;
   if (next < VFULL_MV_MIN) {
     next = VFULL_MV_MIN;
   }
@@ -9006,10 +10017,11 @@ void onIdleBattMvSample(float mvCal, unsigned long now) {
   vFullMv = next;
   saveBattFullLearnToEEPROM();
 
-  char msg[128];
+  char msg[160];
   snprintf(msg, sizeof(msg),
-           "vFullMv %.1f->%.1f step=%.1f flush=%lu",
-           oldV, vFullMv, step, (unsigned long)lifetimeFlushCount);
+           "vFullMv %.1f->%.1f delta=%.1f mean=%.1f pad=%.1f flush=%lu",
+           oldV, vFullMv, vFullMv - oldV, candidate, LEARN_ANCHOR_PAD_MV,
+           (unsigned long)lifetimeFlushCount);
   logBattFullLearnUpdate(msg, mvCal);
 }
 
@@ -9075,6 +10087,10 @@ static void resetRuntimeSagStrikes() {
 }
 
 static bool checkRuntimeSagDebounced(float v, const char* reason) {
+  // Invalid ADC (NaN) is not a voltage sag — skip until a trusted sample returns.
+  if (v != v) {
+    return false;
+  }
   if (v >= minLoadedBatteryV) {
     resetRuntimeSagStrikes();
     return false;
@@ -9179,7 +10195,15 @@ bool measureBatteryUnderLoad(float* vIdle, float* vLoad, int testDuty, uint16_t 
   snprintf(msg, sizeof(msg), "start duty=%d settle=%ums", testDuty, (unsigned)settleMs);
   logPowerTestEvent(tag, msg, false);
 
-  float idle = readBatteryVoltageQuiet();
+  float idle = 0.0f;
+  if (!readBatteryVoltageWithRetry(&idle, "idle")) {
+    applyHeaterPwmDuty(0);
+    snprintf(msg, sizeof(msg),
+             "battery_adc_read_failed stage=idle attempts=%d",
+             BATT_ADC_READ_ATTEMPTS);
+    logPowerTestEvent(tag, msg, true);
+    return false;
+  }
   if (vIdle) {
     *vIdle = idle;
   }
@@ -9192,7 +10216,15 @@ bool measureBatteryUnderLoad(float* vIdle, float* vLoad, int testDuty, uint16_t 
     feedTaskWatchdog();
     wdtSafeDelay(5);
   }
-  float loaded = readBatteryVoltageQuiet();
+  float loaded = 0.0f;
+  if (!readBatteryVoltageWithRetry(&loaded, "loaded")) {
+    applyHeaterPwmDuty(0);
+    snprintf(msg, sizeof(msg),
+             "battery_adc_read_failed stage=loaded attempts=%d",
+             BATT_ADC_READ_ATTEMPTS);
+    logPowerTestEvent(tag, msg, true);
+    return false;
+  }
   applyHeaterPwmDuty(0);
   if (vLoad) {
     *vLoad = loaded;
@@ -9213,6 +10245,10 @@ bool measureBatteryUnderLoad(float* vIdle, float* vLoad, int testDuty, uint16_t 
 }
 
 int getHeaterPwmCapForVoltage(float batteryV) {
+  // Untrusted / failed ADC sample: prefer reduced duty over allowing full PWM.
+  if (batteryV != batteryV) {
+    return heaterPwmReduced;
+  }
   int pwm = HEATER_PWM_MAX;
   if (batteryV < heaterCapVFull) {
     return heaterPwmReduced;
@@ -9249,14 +10285,27 @@ bool assessBatteryUsable(const char* tag, bool forceRefresh, bool* outFlushAllow
   };
 
   if (!shouldRefreshBatteryCache(forceRefresh)) {
+    batteryAdcReadFailed = false;
     if (outFlushAllowed) {
       *outFlushAllowed = batteryAssessment.flushAllowed;
     }
     return batteryAssessment.assessPassed;
   }
 
+  batteryAdcReadFailed = false;
   char msg[128];
-  float vIdle = readBatteryVoltageQuiet();
+  float vIdle = 0.0f;
+  if (!readBatteryVoltageWithRetry(&vIdle, "idle")) {
+    snprintf(msg, sizeof(msg),
+             "battery_adc_read_failed stage=idle attempts=%d",
+             BATT_ADC_READ_ATTEMPTS);
+    logPowerTestEvent(assessTag, msg, true);
+    markBatteryAssessAdcUnavailable();
+    if (outFlushAllowed) {
+      *outFlushAllowed = false;
+    }
+    return false;
+  }
   float minIdle = minIdleBatteryV();
   if (vIdle < minIdle) {
     snprintf(msg, sizeof(msg), "idle_fail v=%.2f min_idle=%.2f", vIdle, minIdle);
@@ -9323,7 +10372,18 @@ bool assessBatteryUsable(const char* tag, bool forceRefresh, bool* outFlushAllow
       feedTaskWatchdog();
       wdtSafeDelay(5);
     }
-    float vLoad = readBatteryVoltageQuiet();
+    float vLoad = 0.0f;
+    if (!readBatteryVoltageWithRetry(&vLoad, "loaded")) {
+      snprintf(msg, sizeof(msg),
+               "battery_adc_read_failed stage=loaded attempts=%d",
+               BATT_ADC_READ_ATTEMPTS);
+      logPowerTestEvent(assessTag, msg, true);
+      markBatteryAssessAdcUnavailable();
+      if (outFlushAllowed) {
+        *outFlushAllowed = false;
+      }
+      return false;
+    }
     int heaterAdc = readHeaterCurrentAdc();
     float heaterA = heaterCurrentFromAdc(heaterAdc);
     applyHeaterPwmDuty(0);
@@ -9346,7 +10406,17 @@ bool assessBatteryUsable(const char* tag, bool forceRefresh, bool* outFlushAllow
       step.heaterA = heaterA;
     }
 
-    stepIdle = readBatteryVoltageQuiet();
+    if (!readBatteryVoltageWithRetry(&stepIdle, "step_idle")) {
+      snprintf(msg, sizeof(msg),
+               "battery_adc_read_failed stage=step_idle attempts=%d",
+               BATT_ADC_READ_ATTEMPTS);
+      logPowerTestEvent(assessTag, msg, true);
+      markBatteryAssessAdcUnavailable();
+      if (outFlushAllowed) {
+        *outFlushAllowed = false;
+      }
+      return false;
+    }
     wdtSafeDelay(20);
   }
 
@@ -9420,7 +10490,8 @@ bool isM1MotorActive() {
   return mechanismMotorRunning
       || case6CutMotorRunning
       || case6PrecoolCutRunning
-      || motorHomingActive;
+      || motorHomingActive
+      || m1JamReverseActive;
 }
 
 void initBrownoutStreak() {
@@ -9709,7 +10780,7 @@ bool shouldDeferHomingAtBoot(const char** reason) {
 
 void tryStartDeferredHomingIfReady() {
   // Retry when homing was deferred; ERROR_CODE is not part of this gate (cleared on assess pass).
-  if (!motorHomingDeferred || motorHomingActive || isFlushing) {
+  if (!motorHomingDeferred || motorHomingActive || isFlushing || m1JamReverseActive) {
     return;
   }
   if (isHardwareLikelyDisconnectedForUserAction()) {
@@ -9749,72 +10820,106 @@ void tryStartDeferredHomingIfReady() {
 }
 
 float readBatteryVoltage() {
-  float adc = 0.0f;
-  float mvCal = 0.0f;
-  float batteryVoltage = sampleBatteryVoltage(&adc, &mvCal);
+  BatteryVoltageSample sample;
+  sampleBatteryVoltage(&sample);
 
   if (!batteryAssessment.inProgress) {
     int chargeLevel = batteryAssessment.valid ? batteryAssessment.usablePercent
-                                              : usablePercentFromVLoad(batteryVoltage);
+                                              : (sample.valid ? usablePercentFromVLoad(sample.voltage) : 0);
     const char* usableSuffix = batteryAssessment.valid ? " cached" : "";
 
-    Serial.printf("Battery Debug: ADC=%.1f, VMON_CAL=%.1fmV, Battery=%.2fV, Usable=%d%%%s, charging=%d, vFullMv=%.1f, seed=%.1f\n",
-                  adc, mvCal, batteryVoltage, chargeLevel, usableSuffix, isCharging ? 1 : 0,
+    Serial.printf("Battery Debug: ADC=%.1f, VMON_CAL=%.1fmV, Battery=%.2fV, valid=%d, failedMv=%d, Usable=%d%%%s, charging=%d, vFullMv=%.1f, seed=%.1f\n",
+                  sample.adc, sample.mvCal,
+                  sample.valid ? sample.voltage : 0.0f,
+                  sample.valid ? 1 : 0,
+                  sample.failedMvReads,
+                  chargeLevel, usableSuffix, isCharging ? 1 : 0,
                   vFullMv, vFullMvSeed);
     if (serial_streaming_enabled) {
-      sendSerialToBLE("BAT_ADC: " + String(adc, 1) + ", USABLE: " + String(chargeLevel) + "%\n");
+      sendSerialToBLE("BAT_ADC: " + String(sample.adc, 1) + ", USABLE: " + String(chargeLevel) + "%\n");
     }
   }
-  return batteryVoltage;
+  return sample.valid ? sample.voltage : NAN;
+}
+
+bool sampleBatteryTemperature(BatteryTempSample* out) {
+  if (out == nullptr) {
+    return false;
+  }
+
+  int adcSum = 0;
+  for (int i = 0; i < kBatteryTempAdcSamples; i++) {
+    adcSum += analogRead(batteryTempPin);
+  }
+  int adc = adcSum / kBatteryTempAdcSamples;
+  float voltage = adc * (3.3f / 4095.0f);
+
+  out->adc = adc;
+  out->voltage = voltage;
+  out->resistanceOhms = 0.0f;
+  out->tempC = NAN;
+  out->valid = false;
+  out->error = "RANGE";
+
+  // Near the rails the divider is open or shorted. Do not divide by ~0.
+  if (voltage <= 0.02f) {
+    out->error = "OPEN";
+    return false;
+  }
+  if (voltage >= 3.28f) {
+    out->error = "SHORT";
+    return false;
+  }
+
+  // 3.3V -> NTC -> GPIO5 -> kBatteryTempFixedOhms -> GND
+  float resistance = kBatteryTempFixedOhms * (3.3f - voltage) / voltage;
+  out->resistanceOhms = resistance;
+
+  float tempC = NAN;
+  if (!batteryTempCFromKohm(resistance / 1000.0f, &tempC)) {
+    out->tempC = tempC;
+    out->error = "RANGE";
+    return false;
+  }
+  out->tempC = tempC;
+  out->valid = true;
+  out->error = nullptr;
+  return true;
 }
 
 float readBatteryTemperatureQuiet() {
-  int analogValue = analogRead(batteryTempPin);
-  float voltage = analogValue * (3.3f / 4095.0f);
-  float thermistorResistance = 10000.0f * (3.3f - voltage) / voltage;
-  float ln_ratio = log(thermistorResistance / 10000.0f);
-  float steinhart = ln_ratio / 3950.0f + 1.0f / (25.0f + 273.15f);
-  return (1.0f / steinhart) - 273.15f;
+  BatteryTempSample sample;
+  if (!sampleBatteryTemperature(&sample) || !sample.valid) {
+    return NAN;
+  }
+  return sample.tempC;
 }
 
 float readBatteryTemperature() {
-  int analogValue = analogRead(batteryTempPin);
-  
-  // Step 1: Convert ADC reading to voltage (0-3.3V)
-  float voltage = analogValue * (3.3 / 4095.0);
-  
-  // Step 2: Calculate thermistor resistance using voltage divider formula
-  // Voltage divider: 3.3V -> 10kΩ pull-up -> NTC thermistor -> GND
-  // Formula: R_thermistor = R_pullup * (V_supply - V_measured) / V_measured
-  float thermistorResistance = 10000.0 * (3.3 - voltage) / voltage;
-  
-  // Step 3: Steinhart-Hart equation for NTC thermistor temperature calculation
-  // Using typical 10kΩ NTC thermistor coefficients (B25/85 = 3950K)
-  // Formula: 1/T = 1/B * ln(R/R0) + 1/T0
-  // Where: B = 3950K, R0 = 10000Ω, T0 = 25°C = 298.15K
-  float ln_ratio = log(thermistorResistance / 10000.0);
-  float steinhart = ln_ratio / 3950.0 + 1.0 / (25.0 + 273.15);
-  float temperature = (1.0 / steinhart) - 273.15;
-  
-  // Detailed debug output to Serial
+  BatteryTempSample sample;
+  sampleBatteryTemperature(&sample);
+
   Serial.println("=== BATTERY TEMPERATURE CALCULATION DEBUG ===");
-  Serial.printf("Step 1 - ADC Reading: %d (0-4095)\n", analogValue);
-  Serial.printf("Step 2 - Voltage: %.3fV (ADC * 3.3/4095)\n", voltage);
-  Serial.printf("Step 3 - Thermistor Resistance: %.0fΩ\n", thermistorResistance);
-  Serial.printf("Step 4 - ln(R/R0): %.4f\n", ln_ratio);
-  Serial.printf("Step 5 - Steinhart: %.6f\n", steinhart);
-  Serial.printf("Step 6 - Temperature: %.1f°C\n", temperature);
+  Serial.printf("ADC Reading: %d (0-4095, mean of %d)\n", sample.adc, kBatteryTempAdcSamples);
+  Serial.printf("Voltage: %.3fV\n", sample.voltage);
+  Serial.printf("Thermistor Resistance: %.0f ohm (fixed leg %.0f ohm)\n",
+                sample.resistanceOhms, kBatteryTempFixedOhms);
+  if (sample.valid) {
+    Serial.printf("Temperature: %.1f C\n", sample.tempC);
+  } else {
+    Serial.printf("Temperature invalid: %s\n", sample.error ? sample.error : "RANGE");
+  }
   Serial.println("=============================================");
 
-  // Include motor fault health in battery temp debug so it can be monitored
-  // without running a full flush sequence.
   String faultSnapshot = buildMotorFaultStatusSnapshot();
-  
-  // Debug output to Bluetooth: one string to avoid truncation/interleaving
   if (serial_streaming_enabled) {
-    sendSerialToBLE("=== BATTERY TEMP DEBUG ===\nADC: " + String(analogValue) + ", Voltage: " + String(voltage, 2) + "V, Resistance: " + String(thermistorResistance, 2) + " Ohm, Temp: " + String(temperature, 2) + " C, " + faultSnapshot + "\n");
+    sendSerialToBLE("=== BATTERY TEMP DEBUG ===\nADC: " + String(sample.adc) +
+                    ", Voltage: " + String(sample.voltage, 2) +
+                    "V, Resistance: " + String(sample.resistanceOhms, 0) +
+                    " Ohm, Temp: " + String(sample.valid ? sample.tempC : NAN, 2) +
+                    " C, " + faultSnapshot + "\n");
   }
-  return temperature;
+  return sample.valid ? sample.tempC : NAN;
 }
 
 int getBatteryChargeLevel() {
@@ -9871,13 +10976,16 @@ void displayBatteryChargeLevel() {
   streamBatteryAssessReport("display");
 
   // Averaged ADC/VMON_CAL sample after assess (for divider troubleshooting over Serial + BLE serial)
-  float adc = 0.0f;
-  float mvCal = 0.0f;
-  float batteryFromAdc = sampleBatteryVoltage(&adc, &mvCal);
-  char adcLine[192];
+  BatteryVoltageSample sample;
+  sampleBatteryVoltage(&sample);
+  char adcLine[224];
   snprintf(adcLine, sizeof(adcLine),
-           "Battery Debug: ADC=%.1f, VMON_CAL=%.1fmV, Battery=%.2fV, charging=%d, vFullMv=%.1f, seed=%.1f",
-           adc, mvCal, batteryFromAdc, isCharging ? 1 : 0,
+           "Battery Debug: ADC=%.1f, VMON_CAL=%.1fmV, Battery=%.2fV, valid=%d, failedMv=%d, charging=%d, vFullMv=%.1f, seed=%.1f",
+           sample.adc, sample.mvCal,
+           sample.valid ? sample.voltage : 0.0f,
+           sample.valid ? 1 : 0,
+           sample.failedMvReads,
+           isCharging ? 1 : 0,
            vFullMv, vFullMvSeed);
   emitBatteryReportLine(adcLine);
 
@@ -9940,18 +11048,14 @@ void updateFlushCompleteLedCue(unsigned long elapsedMs) {
 
   if (phase < totalLeds) {
     // Bottom→top cumulative on.
-    for (int i = 0; i < totalLeds; i++) {
-      mcp_digitalWrite(getLedPin(i), i <= phase ? HIGH : LOW);
-    }
+    controlPanelLedShadow = ledShadowThroughIndex(phase);
     return;
   }
 
   phase -= totalLeds;
   if (phase < totalLeds) {
     // Bottom→top cumulative off.
-    for (int i = 0; i < totalLeds; i++) {
-      mcp_digitalWrite(getLedPin(i), i <= phase ? LOW : HIGH);
-    }
+    controlPanelLedShadow = ledShadowAllOn() & ~ledShadowThroughIndex(phase);
   }
 }
 
@@ -9959,11 +11063,16 @@ bool mechanismNeedsHomingAfterCancel() {
   return (flushStep >= 2) || (digitalRead(microswitchOpenPin) != LOW);
 }
 
-bool isDeviceIdleForDualButton() {
-  return !isFlushing
-      && !motorHomingActive
-      && !manualFeedActive
-      && !mechanismMotorRunning;
+bool flushOwnsControlPanelLeds() {
+  return isFlushing || flushCancelRecoveryActive;
+}
+
+void clearControlPanelLedsIfIdle() {
+  if (flushOwnsControlPanelLeds()) {
+    return;
+  }
+  controlPanelLedShadow = 0;
+  paintControlPanelLedShadow();
 }
 
 bool acceptFlushCancel(bool button1Pressed, bool button2Pressed) {
@@ -9995,6 +11104,10 @@ void stopFlushActiveOperations() {
   heaterOn = false;
   heaterOff();
   motors.setM2Speed(0);
+  if (m1JamReverseActive) {
+    motors.setM1Speed(0);
+    clearM1JamReverseState();
+  }
   if (case6CutMotorRunning) {
     motors.setM1Speed(0);
     case6CutMotorRunning = false;
@@ -10006,6 +11119,7 @@ void stopFlushActiveOperations() {
 }
 
 void clearFlushStateForCancel() {
+  bool wasFlushing = isFlushing;
   motors.setM2Speed(0);
   motors.setM1Speed(0);
   setFanSpeed(0);
@@ -10043,6 +11157,10 @@ void clearFlushStateForCancel() {
   m1CurrentMaxInWindow = 0.0;
   heaterMaxWallAtFlushStart = false;
   heaterMaxWallThisFlush = false;
+  clearM1JamReverseState();
+  if (wasFlushing) {
+    noteFlushEndedForFanDuty(false);
+  }
 }
 
 void abortFlushPreflight(bool showErrorLed) {
@@ -10151,9 +11269,13 @@ void stopEverything() {
   heaterTargetTemp = K;
   m1CurrentLogWindowStartMillis = 0;
   m1CurrentMaxInWindow = 0.0;
+  clearM1JamReverseState();
 
   for (int i = 0; i < totalLeds; i++) {
     mcp_digitalWrite(getLedPin(i), LOW);
+  }
+  if (wasFlushing) {
+    noteFlushEndedForFanDuty(false);
   }
 }
 
@@ -10171,17 +11293,12 @@ int clampLedIndex(int index) {
 
 void applyLedDrainToIndex(int targetHighestOnIndex, bool forceImmediate = false) {
   targetHighestOnIndex = clampLedIndex(targetHighestOnIndex);
-  if (targetHighestOnIndex >= ledIndex && !forceImmediate) {
-    return;
+  if (targetHighestOnIndex < ledIndex) {
+    ledIndex = targetHighestOnIndex;
   }
-  if (forceImmediate && targetHighestOnIndex == ledIndex) {
-    return;
-  }
+  (void)forceImmediate;  // Section snaps still drain via ledIndex; loop repaints the shadow.
 
-  for (int i = ledIndex; i > targetHighestOnIndex; i--) {
-    mcp_digitalWrite(getLedPin(i), LOW);
-  }
-  ledIndex = targetHighestOnIndex;
+  controlPanelLedShadow = ledShadowThroughIndex(ledIndex);
   ledLastUpdateMillis = millis();
 }
 
@@ -10498,8 +11615,12 @@ void locateMotorPos() {
     return;
   }
   startMotorHoming(motorHomingDeferred && isBatteryOkForHeaterTest());
-  while (motorHomingActive) {
-    updateMotorHoming();
+  while (motorHomingActive || m1JamReverseActive) {
+    if (m1JamReverseActive) {
+      updateM1JamReverse();
+    } else {
+      updateMotorHoming();
+    }
     feedTaskWatchdog();
     delay(1);
   }
@@ -10540,12 +11661,27 @@ void updateMotorHoming() {
         motors.setM1Speed(-400);
         mechanismMotorRunning = true;
         motorHomingPhase = HOMING_OPEN_FULL;
+        m1OpenStallHighSinceMs = 0;
       }
       motorHomingPhaseStartMillis = millis();
       break;
     }
     case HOMING_PARTIAL_CLOSE: {
       if (millis() - motorHomingPhaseStartMillis > maxOpeningTimeMs()) {
+        if (digitalRead(microswitchClosePin) != LOW && readM1Current() > M1_STALL_CURRENT_A) {
+          unsigned long elapsedMs = millis() - motorHomingPhaseStartMillis;
+          int openSw = (digitalRead(microswitchOpenPin) == LOW) ? 1 : 0;
+          int closeSw = (digitalRead(microswitchClosePin) == LOW) ? 1 : 0;
+          int m1Nfault = digitalRead(M1NFAULT_PIN);
+          SerialBLE_println("Homing close timeout jam — reversing");
+          if (motorHomingDeferred) {
+            recordMotorHomingFailure(motorHomingPhase, elapsedMs, openSw, closeSw, m1Nfault);
+          }
+          startM1JamReverse(400);
+          motorHomingActive = false;
+          motorHomingPhase = HOMING_IDLE;
+          return;
+        }
         abortMotorHomingOnTimeout(motorHomingPhase);
         return;
       }
@@ -10565,6 +11701,7 @@ void updateMotorHoming() {
         mechanismMotorRunning = true;
         motorHomingPhase = HOMING_OPEN_FULL;
         motorHomingPhaseStartMillis = millis();
+        m1OpenStallHighSinceMs = 0;
       }
       break;
     }
@@ -10578,6 +11715,7 @@ void updateMotorHoming() {
         mechanismMotorRunning = false;
         motorHomingActive = false;
         motorHomingPhase = HOMING_IDLE;
+        m1OpenStallHighSinceMs = 0;
         Serial.println("Motor opened fully and positioned (open switch closed).");
         Serial.println("Motor positioning complete.");
         if (motorHomingDeferred) {
@@ -10586,6 +11724,19 @@ void updateMotorHoming() {
         if (cancelRecoveryHomingPending) {
           completeCancelRecoveryReady();
         }
+      } else if (ERROR_CODE == 0 && isM1OpenStallDetected(motorHomingPhaseStartMillis)) {
+        unsigned long elapsedMs = millis() - motorHomingPhaseStartMillis;
+        int openSw = (digitalRead(microswitchOpenPin) == LOW) ? 1 : 0;
+        int closeSw = (digitalRead(microswitchClosePin) == LOW) ? 1 : 0;
+        int m1Nfault = digitalRead(M1NFAULT_PIN);
+        SerialBLE_println("Homing open stall — reversing");
+        if (motorHomingDeferred) {
+          recordMotorHomingFailure(motorHomingPhase, elapsedMs, openSw, closeSw, m1Nfault);
+        }
+        startM1JamReverse(-400);
+        motorHomingActive = false;
+        motorHomingPhase = HOMING_IDLE;
+        return;
       }
       break;
     }
@@ -10602,12 +11753,7 @@ void LEDErrorCode(int errorCode) { // Modified to accept errorCode
   Serial.print("Flashing Error Code: ");
   Serial.println(errorCode);
   if (errorCode != EEPROM_INVALID_ERROR_CODE) {
-    const char* msg = (errorCode == 1) ? "motor_timeout" : (errorCode == 2) ? "low_battery" :
-      (errorCode == 3) ? "heater_overheat" : (errorCode == 4) ? "motor_fault" :
-      (errorCode == 5) ? "heater_current_fail" : (errorCode == 6) ? "heater_max_wall" :
-      (errorCode == HEATER_FAILSAFE_ERROR_CODE) ? "heater_failsafe" :
-      (errorCode == HEATER_MAX_TEMP_FAILSAFE_ERROR_CODE) ? "heater_max_temp_failsafe" : "unknown";
-    logError("runtime", errorCode, msg, true);
+    logError("runtime", errorCode, activeErrorCodeName(errorCode), true);
   }
   displayErrorCodeLeds(errorCode);
 }
@@ -10632,6 +11778,10 @@ void updateHeaterPID() {
   }
 
   float v = readBatteryVoltageQuiet();
+  // Prefer last known-good assessment idle voltage if ADC batch is invalid this cycle.
+  if (v != v && batteryAssessment.valid) {
+    v = batteryAssessment.vIdle;
+  }
   int cap = getHeaterPwmCapForVoltage(v);
   if (cap < 1) {
     applyHeaterPwmDuty(0);
@@ -10672,23 +11822,307 @@ void heaterOff() {
 }
 
 // Motor 3 control functions (PWM fan)
-void prepareFanPinsForDeepSleep() {
-  setFanSpeed(0);
+bool isValidFanDutyPercent(uint8_t percent) {
+  return percent == 0 || percent == 25 || percent == 50 || percent == 75 || percent == 100;
+}
 
+uint64_t fanDutyNowUs() {
+  return esp_rtc_get_time_us();
+}
+
+void fanDutyOnOffMinutes(uint8_t percent, uint32_t* onMin, uint32_t* offMin) {
+  if (percent == 25) {
+    *onMin = 15;
+    *offMin = 45;
+  } else if (percent == 50) {
+    *onMin = 30;
+    *offMin = 30;
+  } else if (percent == 75) {
+    *onMin = 45;
+    *offMin = 15;
+  } else {
+    *onMin = 0;
+    *offMin = 0;
+  }
+}
+
+uint64_t fanDutyMinutesToUs(uint32_t minutes) {
+  return (uint64_t)minutes * 60ULL * 1000000ULL;
+}
+
+bool fanDutyScheduleOwnsOutput() {
+  return !isFlushing && !otaEnabled && !fanRunning && !button2FeedStarted;
+}
+
+void applyAuxFanOutput(bool on) {
+  int level = on ? HIGH : LOW;
+  if (lastAuxFanLevel == level) {
+    return;
+  }
+  pinMode(auxFanPin, OUTPUT);
+  digitalWrite(auxFanPin, level);
+  lastAuxFanLevel = level;
+  Serial.printf("Aux fan GPIO%d %s\n", auxFanPin, on ? "ON" : "OFF");
+}
+
+void applyScheduledFanOutput() {
+  if (!fanDutyScheduleOwnsOutput()) {
+    return;
+  }
+  applyAuxFanOutput(rtcFanOutputOn != 0);
+}
+
+void advanceFanDutyPhase() {
+  if (rtcFanDutyPhase == FAN_DUTY_PHASE_POST_FLUSH || rtcFanDutyPercent == 0) {
+    rtcFanDutyPhase = FAN_DUTY_PHASE_IDLE;
+    rtcFanOutputOn = 0;
+    rtcFanDeadlineUs = 0;
+    return;
+  }
+  if (rtcFanDutyPercent == 100) {
+    rtcFanDutyPhase = FAN_DUTY_PHASE_IDLE;
+    rtcFanOutputOn = 1;
+    rtcFanDeadlineUs = 0;
+    return;
+  }
+
+  uint32_t onMin = 0;
+  uint32_t offMin = 0;
+  fanDutyOnOffMinutes(rtcFanDutyPercent, &onMin, &offMin);
+  if (rtcFanDutyPhase == FAN_DUTY_PHASE_ON) {
+    rtcFanDutyPhase = FAN_DUTY_PHASE_OFF;
+    rtcFanOutputOn = 0;
+    rtcFanDeadlineUs = fanDutyNowUs() + fanDutyMinutesToUs(offMin);
+  } else {
+    rtcFanDutyPhase = FAN_DUTY_PHASE_ON;
+    rtcFanOutputOn = 1;
+    rtcFanDeadlineUs = fanDutyNowUs() + fanDutyMinutesToUs(onMin);
+  }
+}
+
+void catchUpFanDutySchedule() {
+  if (!rtcFanScheduleValid) {
+    return;
+  }
+  for (int guard = 0; guard < 8; guard++) {
+    if (rtcFanDeadlineUs == 0 || fanDutyNowUs() < rtcFanDeadlineUs) {
+      return;
+    }
+    advanceFanDutyPhase();
+  }
+}
+
+void stopFanDutyImmediately() {
+  rtcFanDutyPhase = FAN_DUTY_PHASE_IDLE;
+  rtcFanOutputOn = 0;
+  rtcFanDeadlineUs = 0;
+  rtcFanScheduleValid = 1;
+  applyScheduledFanOutput();
+  Serial.println("Fan duty stopped");
+}
+
+void startFanDutyOnPhase() {
+  rtcFanScheduleValid = 1;
+  if (rtcFanDutyPercent == 0) {
+    stopFanDutyImmediately();
+    return;
+  }
+  if (rtcFanDutyPercent == 100) {
+    rtcFanDutyPhase = FAN_DUTY_PHASE_IDLE;
+    rtcFanOutputOn = 1;
+    rtcFanDeadlineUs = 0;
+  } else {
+    uint32_t onMin = 0;
+    uint32_t offMin = 0;
+    fanDutyOnOffMinutes(rtcFanDutyPercent, &onMin, &offMin);
+    rtcFanDutyPhase = FAN_DUTY_PHASE_ON;
+    rtcFanOutputOn = 1;
+    rtcFanDeadlineUs = fanDutyNowUs() + fanDutyMinutesToUs(onMin);
+  }
+  applyScheduledFanOutput();
+  Serial.printf("Fan duty on phase started: %u%%\n", (unsigned)rtcFanDutyPercent);
+}
+
+void startPostFlushFanTail() {
+  rtcFanScheduleValid = 1;
+  rtcFanDutyPhase = FAN_DUTY_PHASE_POST_FLUSH;
+  rtcFanOutputOn = 1;
+  rtcFanDeadlineUs = fanDutyNowUs() + FAN_DUTY_POST_FLUSH_US;
+  applyScheduledFanOutput();
+  Serial.println("Fan post-flush tail started (5 min)");
+}
+
+void beginFanDutyAfterFlush() {
+  fanDutyApplyAfterFlush = false;
+  if (rtcFanDutyPercent == 0) {
+    startPostFlushFanTail();
+  } else {
+    startFanDutyOnPhase();
+  }
+}
+
+void noteFlushEndedForFanDuty(bool completed) {
+  if (otaEnabled) {
+    fanDutyApplyAfterFlush = false;
+    return;
+  }
+  if (completed || fanDutyApplyAfterFlush) {
+    beginFanDutyAfterFlush();
+  }
+}
+
+void serviceFanDutySchedule() {
+  if (!rtcFanScheduleValid || isFlushing || otaEnabled) {
+    return;
+  }
+  catchUpFanDutySchedule();
+  applyScheduledFanOutput();
+}
+
+bool saveFanDutySetting(uint8_t percent) {
+  nvs_handle_t nvsHandle;
+  esp_err_t err = nvs_open(DEV_MODE_NAMESPACE, NVS_READWRITE, &nvsHandle);
+  if (err != ESP_OK) {
+    Serial.printf("Failed to open NVS for fan duty write: %s\n", esp_err_to_name(err));
+    return false;
+  }
+  err = nvs_set_u8(nvsHandle, FAN_DUTY_NVS_KEY, percent);
+  if (err == ESP_OK) {
+    err = nvs_commit(nvsHandle);
+  }
+  nvs_close(nvsHandle);
+  if (err != ESP_OK) {
+    Serial.printf("Failed to persist fan duty: %s\n", esp_err_to_name(err));
+    return false;
+  }
+  return true;
+}
+
+void loadFanDutySetting() {
+  if (rtcFanScheduleValid) {
+    Serial.printf("Fan duty retained across deep sleep: %u%% phase=%u on=%u\n",
+                  (unsigned)rtcFanDutyPercent, (unsigned)rtcFanDutyPhase, (unsigned)rtcFanOutputOn);
+    return;
+  }
+
+  uint8_t stored = 0;
+  nvs_handle_t nvsHandle;
+  esp_err_t err = nvs_open(DEV_MODE_NAMESPACE, NVS_READONLY, &nvsHandle);
+  if (err == ESP_OK) {
+    err = nvs_get_u8(nvsHandle, FAN_DUTY_NVS_KEY, &stored);
+    nvs_close(nvsHandle);
+    if (err != ESP_OK || !isValidFanDutyPercent(stored)) {
+      stored = 0;
+    }
+  } else {
+    stored = 0;
+  }
+
+  rtcFanDutyPercent = stored;
+  rtcFanScheduleValid = 1;
+  rtcFanDeadlineUs = 0;
+  rtcFanDutyPhase = FAN_DUTY_PHASE_IDLE;
+  rtcFanOutputOn = (stored == 100) ? 1 : 0;
+  Serial.printf("Loaded fan duty from NVS: %u%%\n", (unsigned)rtcFanDutyPercent);
+  applyScheduledFanOutput();
+}
+
+bool setFanDutyFromCommand(uint8_t percent) {
+  if (!isValidFanDutyPercent(percent) || !saveFanDutySetting(percent)) {
+    return false;
+  }
+  rtcFanDutyPercent = percent;
+  rtcFanScheduleValid = 1;
+  if (isFlushing) {
+    fanDutyApplyAfterFlush = true;
+    Serial.printf("Fan duty %u%% stored until flush ends\n", (unsigned)percent);
+    return true;
+  }
+  if (percent == 0) {
+    stopFanDutyImmediately();
+  } else {
+    startFanDutyOnPhase();
+  }
+  return true;
+}
+
+String buildFanDutyStatusMessage() {
+  return String("FAN_DUTY:") + String(rtcFanDutyPercent);
+}
+
+void holdFanPinsForDeepSleep(bool auxOn, bool detachLedc) {
+  if (detachLedc) {
+    setFanSpeed(0);
+    ledcDetach(sealerFanPWM);
+  }
   pinMode(sealerFanPwr, OUTPUT);
   pinMode(sealerFanReverse, OUTPUT);
   pinMode(sealerFanPWM, OUTPUT);
+  pinMode(auxFanPin, OUTPUT);
   digitalWrite(sealerFanPwr, LOW);
   digitalWrite(sealerFanReverse, LOW);
   digitalWrite(sealerFanPWM, LOW);
+  int auxLevel = auxOn ? 1 : 0;
+  digitalWrite(auxFanPin, auxLevel);
   gpio_set_level((gpio_num_t)sealerFanPwr, 0);
   gpio_set_level((gpio_num_t)sealerFanReverse, 0);
   gpio_set_level((gpio_num_t)sealerFanPWM, 0);
-
+  gpio_set_level((gpio_num_t)auxFanPin, auxLevel);
   gpio_hold_en((gpio_num_t)sealerFanPwr);
   gpio_hold_en((gpio_num_t)sealerFanReverse);
   gpio_hold_en((gpio_num_t)sealerFanPWM);
+  gpio_hold_en((gpio_num_t)auxFanPin);
   gpio_deep_sleep_hold_en();
+  lastAuxFanLevel = auxLevel ? HIGH : LOW;
+  lastFanState = 0;
+}
+
+void prepareFanPinsForDeepSleep() {
+  holdFanPinsForDeepSleep(rtcFanOutputOn != 0, true);
+}
+
+void enableDeepSleepWakeSources() {
+  rtc_gpio_init((gpio_num_t)controlPanelWake);
+  rtc_gpio_pullup_en((gpio_num_t)controlPanelWake);
+  rtc_gpio_pulldown_dis((gpio_num_t)controlPanelWake);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)controlPanelWake, 0);
+
+  if (rtcFanDeadlineUs == 0) {
+    return;
+  }
+  uint64_t now = fanDutyNowUs();
+  if (rtcFanDeadlineUs <= now) {
+    return;
+  }
+  uint64_t waitUs = rtcFanDeadlineUs - now;
+  esp_err_t err = esp_sleep_enable_timer_wakeup(waitUs);
+  if (err == ESP_OK) {
+    Serial.printf("Deep sleep fan timer armed for %llu s\n",
+                  (unsigned long long)(waitUs / 1000000ULL));
+  } else {
+    Serial.printf("esp_sleep_enable_timer_wakeup failed: %s\n", esp_err_to_name(err));
+  }
+}
+
+bool fanDutyTimerWakeContinueSleep() {
+  if (!rtcFanScheduleValid) {
+    return false;
+  }
+  if (rtcFanDeadlineUs != 0) {
+    advanceFanDutyPhase();
+  }
+  if (rtc_gpio_get_level((gpio_num_t)controlPanelWake) == 0) {
+    Serial.println("Fan duty timer wake with button pressed - staying awake");
+    return false;
+  }
+  Serial.printf("Fan duty timer wake: output=%u phase=%u\n",
+                (unsigned)rtcFanOutputOn, (unsigned)rtcFanDutyPhase);
+  releaseFanPinsFromDeepSleepHold();
+  holdFanPinsForDeepSleep(rtcFanOutputOn != 0, false);
+  enableDeepSleepWakeSources();
+  Serial.flush();
+  esp_deep_sleep_start();
+  return true;
 }
 
 void releaseFanPinsFromDeepSleepHold() {
@@ -10696,6 +12130,7 @@ void releaseFanPinsFromDeepSleepHold() {
   gpio_hold_dis((gpio_num_t)sealerFanPwr);
   gpio_hold_dis((gpio_num_t)sealerFanReverse);
   gpio_hold_dis((gpio_num_t)sealerFanPWM);
+  gpio_hold_dis((gpio_num_t)auxFanPin);
 }
 
 void setFanSpeed(int speed) {
@@ -10719,6 +12154,97 @@ void setFanSpeed(int speed) {
 
 bool getM3Fault() {
   return false;  // PWM fan has no fault pin
+}
+
+void clearM1JamReverseState() {
+  m1JamReverseActive = false;
+  m1JamReverseStartMs = 0;
+  m1JamReverseSpeed = 0;
+  m1OpenStallHighSinceMs = 0;
+}
+
+bool isM1OpenStallDetected(unsigned long motionStartMs) {
+  unsigned long now = millis();
+  if (digitalRead(microswitchOpenPin) == LOW) {
+    m1OpenStallHighSinceMs = 0;
+    return false;
+  }
+  if ((now - motionStartMs) < M1_OPEN_STALL_INRUSH_MS) {
+    m1OpenStallHighSinceMs = 0;
+    return false;
+  }
+  if (readM1Current() > M1_STALL_CURRENT_A) {
+    if (m1OpenStallHighSinceMs == 0) {
+      m1OpenStallHighSinceMs = now;
+    } else if ((now - m1OpenStallHighSinceMs) >= M1_OPEN_STALL_DEBOUNCE_MS) {
+      return true;
+    }
+  } else {
+    m1OpenStallHighSinceMs = 0;
+  }
+  return false;
+}
+
+void startM1JamReverse(int lastSpeed) {
+  if (m1JamReverseActive) {
+    return;
+  }
+  int reverseSpeed = (lastSpeed >= 0) ? -400 : 400;
+  float m1A = readM1Current();
+  int openSw = (digitalRead(microswitchOpenPin) == LOW) ? 1 : 0;
+  int closeSw = (digitalRead(microswitchClosePin) == LOW) ? 1 : 0;
+
+  motors.setM2Speed(0);
+  setFanSpeed(0);
+  m3ReverseActive = false;
+  motors.setM1Speed(reverseSpeed);
+  mechanismMotorRunning = true;
+  m1JamReverseActive = true;
+  m1JamReverseStartMs = millis();
+  m1JamReverseSpeed = reverseSpeed;
+  m1OpenStallHighSinceMs = 0;
+
+  SerialBLE_print("M1 jam reverse start last=");
+  SerialBLE_print(lastSpeed);
+  SerialBLE_print(" reverse=");
+  SerialBLE_print(reverseSpeed);
+  SerialBLE_print(" m1A=");
+  SerialBLE_print(m1A);
+  SerialBLE_print(" open_sw=");
+  SerialBLE_print(openSw);
+  SerialBLE_print(" close_sw=");
+  SerialBLE_println(closeSw);
+}
+
+static void finishM1JamReverse() {
+  motors.setM1Speed(0);
+  mechanismMotorRunning = false;
+  bool doAbort = (ERROR_CODE == 0);
+  clearM1JamReverseState();
+  if (doAbort) {
+    SerialBLE_println("M1 jam reverse complete");
+    ERROR_CODE = 1;
+    stopEverything();
+    LEDErrorCode(ERROR_CODE);
+  }
+}
+
+void updateM1JamReverse() {
+  if (!m1JamReverseActive) {
+    return;
+  }
+  bool hitOpposite = false;
+  if (m1JamReverseSpeed < 0) {
+    hitOpposite = (digitalRead(microswitchOpenPin) == LOW);
+  } else {
+    hitOpposite = (digitalRead(microswitchClosePin) == LOW);
+  }
+  if (hitOpposite || (millis() - m1JamReverseStartMs >= M1_JAM_REVERSE_MS)) {
+    if (hitOpposite) {
+      SerialBLE_println("M1 jam reverse stopped at opposite endstop");
+    }
+    finishM1JamReverse();
+  }
 }
 
 // Current monitoring function
@@ -11101,3 +12627,4 @@ void streamSerialToBLE() {
     }
   }
 }
+

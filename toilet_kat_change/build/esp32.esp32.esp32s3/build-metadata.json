@@ -3,8 +3,8 @@
     "arduinoEsp32Core":  "3.3.3",
     "espIdfVersion":  "v5.5.1-418-gf1a1df9b2e",
     "espIdfLibsTag":  "f1a1df9b",
-    "appBinSize":  948832,
-    "appBinMd5":  "1a8ace76fb943ec463d9ffb5ba37d545",
+    "appBinSize":  964080,
+    "appBinMd5":  "4046e8be9c8cd80deecf6950e4e89a49",
     "factoryOffset":  "0x10000",
-    "builtAt":  "2026-07-15T10:16:49.8879350Z"
+    "builtAt":  "2026-11-06T06:55:03.2848406Z"
 }
