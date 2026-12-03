@@ -108,8 +108,8 @@ inline void petMainBoardWatchdog(void* /*arg*/) {
 
 // Call only after mainBoardPins().sharedMotorPwm is true.
 // SET0 and SET1 stay high. The timer pets WDI so delay() cannot miss the window.
-// A second start restarts the same timer. Light sleep stops esp_timer, so the
-// sleep path stops this timer and pets itself.
+// A second start restarts the same timer. Deep sleep stops the timer. The
+// watchdog reset track is removed, so a missed pet holds the heater off only.
 inline void startMainBoardWatchdog() {
   const MainBoardPins& pins = kMainBoardPinsV2;
   pinMode(pins.wdtSet1, OUTPUT);

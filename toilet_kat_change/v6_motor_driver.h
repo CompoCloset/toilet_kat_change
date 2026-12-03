@@ -13,6 +13,15 @@ class BoardMotors {
   void begin(const MainBoardPins& pins) { pins_ = &pins; }
 
   void setMechanismMotorSpeed(int16_t speed) {
+    // A stalled V1 MAX14870 is already in current-limit fast decay. Flipping
+    // DIR while enabled does not produce torque. Coast, then start the new
+    // direction so a jam backup actually turns around.
+    const bool reversing =
+        (mechanismSpeed_ > 0 && speed < 0) || (mechanismSpeed_ < 0 && speed > 0);
+    if (reversing && pins_ != nullptr) {
+      digitalWrite(pins_->m1En, HIGH);
+      delay(25);
+    }
     mechanismSpeed_ = speed;
     apply();
   }

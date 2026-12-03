@@ -326,14 +326,14 @@ struct HWCFGConfigStore {
 #  if __has_include("software_version_build.h")
 #    include "software_version_build.h"
 #  else
-const char* SOFTWARE_VERSION_NUMBER = "4.3.3";
-const char* FACTORY_SOFTWARE_DATE = "2026-11-05";
-const char* SOFTWARE_BUILD_DATE = "2026-11-05";  // YYYY-MM-DD — update with each build
+const char* SOFTWARE_VERSION_NUMBER = "4.3.4";
+const char* FACTORY_SOFTWARE_DATE = "2026-12-03";
+const char* SOFTWARE_BUILD_DATE = "2026-12-03";  // YYYY-MM-DD — update with each build
 #  endif
 #else
-const char* SOFTWARE_VERSION_NUMBER = "4.3.3";
-const char* FACTORY_SOFTWARE_DATE = "2026-11-05";
-const char* SOFTWARE_BUILD_DATE = "2026-11-05";  // YYYY-MM-DD — update with each build
+const char* SOFTWARE_VERSION_NUMBER = "4.3.4";
+const char* FACTORY_SOFTWARE_DATE = "2026-12-03";
+const char* SOFTWARE_BUILD_DATE = "2026-12-03";  // YYYY-MM-DD — update with each build
 #endif
 
 // Forward declarations
@@ -452,8 +452,13 @@ void clearBrownoutStreakOnSuccessfulBoot();
 void loadMotorHomingDeferredFromNvs();
 void saveMotorHomingDeferredToNvs(const char* reason);
 void clearMotorHomingDeferredFromNvs();
-void deferMotorHoming(const char* reason);
+void deferMotorHoming(const char* reason, bool latchLowBatteryError = true);
 void clearMotorHomingDeferred();
+enum HeldFlushResult : uint8_t {
+  HELD_FLUSH_STARTED = 0,
+  HELD_FLUSH_BLOCKED_YIELD = 1
+};
+HeldFlushResult commitHeldFlush();
 void applyLoadedMotorHomingDeferred();
 bool shouldDeferHomingAtBoot(const char** reason);
 void tryStartDeferredHomingIfReady();
@@ -468,6 +473,8 @@ void clearMechanismMotorJamReverseState();
 void startCase5JamReopen();
 void updateCase5JamReopen();
 void clearCase5JamReopenState();
+void clearCase5JamCloseGrace();
+void logCase5CloseTimeout(bool closeSwLow, float mechanismMotorA, const char* cause);
 bool isMechanismMotorOpenStallDetected(unsigned long motionStartMs);
 float readTemperature();
 float readMechanismMotorCurrent();
@@ -578,7 +585,6 @@ void serviceFanDutySchedule();
 void beginFanDutyAfterFlush();
 void noteFlushEndedForFanDuty(bool completed);
 bool fanDutyTimerWakeContinueSleep();
-void lightSleepUntilButton();
 void enableDeepSleepWakeSources();
 void initHeaterPidController();
 void initCorePlatformServices();
@@ -641,6 +647,7 @@ unsigned long mechanismMotorCurrentLogWindowStartMillis = 0;
 float mechanismMotorCurrentMaxInWindow = 0.0;
 const float MECHANISM_MOTOR_STALL_CURRENT_A = 0.5f;
 const unsigned long MECHANISM_MOTOR_JAM_REVERSE_MS = 2000;
+const unsigned long CASE5_JAM_CLOSE_GRACE_MS = 1500;
 const unsigned long MECHANISM_MOTOR_OPEN_STALL_INRUSH_MS = 300;
 const unsigned long MECHANISM_MOTOR_OPEN_STALL_DEBOUNCE_MS = 150;
 bool mechanismMotorJamReverseActive = false;
@@ -648,6 +655,8 @@ unsigned long mechanismMotorJamReverseStartMs = 0;
 int mechanismMotorJamReverseSpeed = 0;
 bool case5JamReopenActive = false;
 unsigned long case5JamReopenStartMs = 0;
+bool case5JamCloseGraceActive = false;
+unsigned long case5JamCloseGraceStartMs = 0;
 unsigned long mechanismMotorOpenStallHighSinceMs = 0;
 bool heaterOutputOn = false;  // Physical heater output state (independent from heater phase state)
 unsigned long maxHeaterWallTimeMs = 0;  // Computed once at flush start (case 0) and reused for that cycle
@@ -810,7 +819,7 @@ const unsigned long BLE_WAKE_GUARD_MS = 30 * 1000;
 const unsigned long BLE_WAKE_GUARD_INTERVAL_MS = 5000;
 const unsigned long INACTIVITY_SLEEP_MS = 5 * 60 * 1000;  // 5 minutes - then deep sleep
 
-// Idle charging detection from VMON_CAL mV drift (lookback up to inactivity sleep window).
+// Idle charging detection from VMON_CAL mV drift (lookback up to the sleep window).
 // Charger connect steps VMON and ripples through n=60 history; assert thresholds are
 // deliberately high (5 mV rise / 1 mV/min slope) so that alone does not latch isCharging.
 const unsigned long CHARGE_SAMPLE_INTERVAL_MS = 5000UL;
@@ -1124,6 +1133,7 @@ uint8_t motorHomingPhase = HOMING_IDLE;
 unsigned long motorHomingPhaseStartMillis = 0;
 bool motorHomingStartOpenSwitchClosed = false;
 bool motorHomingDeferred = false;
+bool flushAfterHomingArmed = false;
 char motorHomingDeferReason[HOMING_DEFER_REASON_MAX] = "";
 unsigned long lastHomingRetryCheckMs = 0;
 static uint8_t motorHomingConsecutiveFailures = 0;
@@ -7409,8 +7419,7 @@ void setup() {
 
   esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
   bool wokeFromDeepSleep = (wakeCause == ESP_SLEEP_WAKEUP_EXT0);
-  if (!boardPins->sharedMotorPwm &&
-      wakeCause == ESP_SLEEP_WAKEUP_TIMER && fanDutyTimerWakeContinueSleep()) {
+  if (wakeCause == ESP_SLEEP_WAKEUP_TIMER && fanDutyTimerWakeContinueSleep()) {
     return;
   }
   if (wakeCause == ESP_SLEEP_WAKEUP_TIMER) {
@@ -7568,8 +7577,9 @@ void setup() {
   {
     const char* deferReason = nullptr;
     if (isHardwareLikelyDisconnectedForUserAction()) {
-      if (motorHomingDeferred) {
-        clearMotorHomingDeferred();
+      // Position stays unknown. Do not latch error 2: that LED means charge the pack.
+      if (!motorHomingDeferred || strcmp(motorHomingDeferReason, "hw_disconnected") != 0) {
+        deferMotorHoming("hw_disconnected", false);
       }
       logPowerTestEvent("homing_defer", "boot_skip hw_disconnected", true);
     } else if (motorHomingDeferred) {
@@ -7691,9 +7701,14 @@ void loop() {
   checkHeaterRuntimeSafety();
   
   // OTA update handling is now done via update_characteristic_callbacks class
-  // Read button states
-  bool button1Pressed = readControlPanelButton1();
+  // Read button states. Silk 2.0 flush is GPIO2 only. A matrix that says 2.2
+  // reads MCP7 and would ignore that press, while feed (MCP15) still logs.
+  // GPIO2 is also the 2.2 diode-OR, so accept it as flush only when feed is up.
   bool button2Pressed = readControlPanelButton2();
+  bool button1Pressed = readControlPanelButton1();
+  if (!button1Pressed && !button2Pressed && readControlPanelWakeLine()) {
+    button1Pressed = true;
+  }
   bool bothButtonsPressedNow = button1Pressed && button2Pressed;
   bool flushCancelInputActive = readFlushCancelInput(button1Pressed, button2Pressed);
   bool flushCancelConfirmed = false;
@@ -7861,11 +7876,12 @@ void loop() {
 
   // Handle individual button presses only if not in battery display mode or dual-button hold
   if (!batteryDisplayMode && !bothButtonsPressedNow && !bothButtonsPressed) {
-    // Trust handshake: GPIO2 wake line confirms trust during TRUST_WAITING
+    // Trust handshake: GPIO2 wake line confirms trust during TRUST_WAITING.
+    // The same hold is still the flush press, so this must not consume it.
     if (g_trustState == TRUST_STATE_WAITING && readControlPanelWakeLine()) {
       onTrustConfirmedByFlushButton();
       SerialBLE_println("Trust confirmed via GPIO2 wake line");
-    } else
+    }
     // Handle button 1 (Flush) - check for hold to enable cutBag
     if (button1Pressed && !button1WasPressed) {
       SerialBLE_println("Button 1 just pressed - start delay timer");
@@ -7883,105 +7899,57 @@ void loop() {
       Serial.printf("DEBUG: Button 1 delay passed, starting hold timer at %lu\n", button1HoldStartTime);
       // Don't start flush sequence immediately - wait to see if it's a hold
     } else if (button1Pressed && button1Held && (millis() - button1HoldStartTime >= BUTTON_HOLD_TIME)) {
-      // Button 1 held long enough - enable cutBag and start flush sequence
-      if (!isFlushing && !motorHomingActive && !motorHomingDeferred) {
-        if (isHardwareLikelyDisconnectedForUserAction()) {
-          if (!button1DisconnectAlertedForCurrentPress) {
-            SerialBLE_println("Hardware not connected (thermistor open) - flush blocked");
-            playHardwareNotConnectedAlert();
-            button1DisconnectAlertedForCurrentPress = true;
-          }
-        } else if (digitalRead(microswitchOpenPin) != LOW) {
-          if (!button1DisconnectAlertedForCurrentPress) {
-            Serial.println("Flush blocked: mechanism not in open state");
-            SerialBLE_println("Flush blocked: mechanism not in open state");
-            button1DisconnectAlertedForCurrentPress = true;
-          }
-        } else {
-          if (!isFlushAllowedByBattery(true)) {
-            if (batteryAdcReadFailed) {
-              logFlushAbortedBatteryAdc("flush_button");
-              showBatteryLevelFeedback(batteryAssessment.usablePercent, false);
-              button1DisconnectAlertedForCurrentPress = true;
-              button1Held = false;
-              button1DelayActive = false;
-              return;
-            }
-            char blockMsg[96];
-            snprintf(blockMsg, sizeof(blockMsg),
-                     "Flush blocked: usable=%d%% threshold=%d%% vIdle=%.2f vLoad=%.2f",
-                     batteryAssessment.usablePercent,
-                     batteryThreshold,
-                     batteryAssessment.vIdle,
-                     batteryAssessment.vLoadWorst);
-            Serial.println(blockMsg);
-            SerialBLE_println(blockMsg);
-            streamBatteryAssessReport("flush_blocked");
-            showBatteryLevelFeedback(batteryAssessment.usablePercent, false);
-            button1DisconnectAlertedForCurrentPress = true;
-            button1Held = false;
-            button1DelayActive = false;
-            return;
-          }
-
-          if (isBlockingFlushError(ERROR_CODE)) {
-            if (!button1DisconnectAlertedForCurrentPress) {
-              char blockMsg[48];
-              snprintf(blockMsg, sizeof(blockMsg), "Flush blocked: error_code=%d", ERROR_CODE);
-              Serial.println(blockMsg);
-              SerialBLE_println(blockMsg);
-              logFlushEvent("flush_event", ERROR_CODE, "blocked_latched_error", true);
-              displayErrorCodeLeds(ERROR_CODE);
-              button1DisconnectAlertedForCurrentPress = true;
-            }
-            button1Held = false;
-            button1DelayActive = false;
-            return;
-          }
-
-          cutBag = true;
-          if (usbTestButton1) {
-            // Drop the simulated hold once the flush is committed so the next
-            // loop does not treat it as a cancel.
-            usbTestButton1 = false;
-            Serial.println("BUTTON:1:0");
-          }
-          SerialBLE_println("Cut Bag mode enabled!");
-          Serial.printf("DEBUG: cutBag set to true, hold time: %lu ms\n", millis() - button1HoldStartTime);
-          flushStartLEDAnimation();
-          
-          // Start flush sequence with cut bag enabled
-          SerialBLE_println("Starting flush sequence with cut bag enabled");
-          
-          // Calculate sequence timing and reset LED state (countdown from full bar)
-          calculateSequenceTiming();
-          ledIndex = totalLeds - 1;
-          controlPanelLedShadow = ledShadowThroughIndex(ledIndex);
-          clockwise = true;
-          ledLastUpdateMillis = millis();
-          
-          flushStep = 0;
-          isFlushing = true;
-          applyAuxFanOutput(true);
-          logFlushEvent("flush_event", 0, "start", false);
-          flushCancelArmed = false;
-          button1Held = false;
-          button1DelayActive = false;
-          button2DelayActive = false;
-          flushStartMillis = millis();
+      // A flush hold always answers. Open thermistor flashes, even during homing.
+      if (!isFlushing && isHardwareLikelyDisconnectedForUserAction()) {
+        flushAfterHomingArmed = false;
+        if (motorHomingActive || mechanismMotorRunning) {
+          motors.setMechanismMotorSpeed(0);
+          mechanismMotorRunning = false;
+          motorHomingActive = false;
+          motorHomingPhase = HOMING_IDLE;
         }
-      } else if (!isFlushing && motorHomingDeferred && !motorHomingActive) {
         if (!button1DisconnectAlertedForCurrentPress) {
-          if (motorHomingRetrySuppressed) {
+          Serial.println("Hardware not connected (thermistor open) - flush blocked");
+          SerialBLE_println("Hardware not connected (thermistor open) - flush blocked");
+          playHardwareNotConnectedAlert();
+          button1DisconnectAlertedForCurrentPress = true;
+        }
+      } else if (!isFlushing &&
+                 (motorHomingActive || motorHomingDeferred || digitalRead(microswitchOpenPin) != LOW)) {
+        if (!motorHomingActive && motorHomingRetrySuppressed) {
+          flushAfterHomingArmed = false;
+          if (!button1DisconnectAlertedForCurrentPress) {
             SerialBLE_println("Flush blocked: homing failed (power cycle after repair)");
             Serial.println("Flush blocked: homing failed (power cycle after repair)");
-          } else {
+            button1DisconnectAlertedForCurrentPress = true;
+          }
+        } else if (!flushAfterHomingArmed) {
+          if (!motorHomingActive && !isBatteryOkForHeaterTest()) {
+            if (!motorHomingDeferred) {
+              deferMotorHoming("homing_blocked_low_battery");
+            }
             SerialBLE_println("Flush blocked: charge battery / homing pending");
             Serial.println("Flush blocked: homing deferred (charge battery)");
+            int level = batteryAssessment.valid ? batteryAssessment.usablePercent : 0;
+            showBatteryLevelFeedback(level, false);
+            button1DisconnectAlertedForCurrentPress = true;
+            button1Held = false;
+            button1DelayActive = false;
+            return;
           }
-          int level = batteryAssessment.valid ? batteryAssessment.usablePercent : 0;
-          showBatteryLevelFeedback(level, false);
-          button1DisconnectAlertedForCurrentPress = true;
+          flushAfterHomingArmed = true;
+          Serial.println("Flush held: homing, then flush");
+          SerialBLE_println("Flush held: homing, then flush");
+          if (!motorHomingActive) {
+            startMotorHoming(true);
+            if (!motorHomingActive) {
+              flushAfterHomingArmed = false;
+            }
+          }
+        }
+      } else if (!isFlushing) {
+        if (commitHeldFlush() == HELD_FLUSH_BLOCKED_YIELD) {
+          return;
         }
       }
     } else if (!button1Pressed && button1Held) {
@@ -7996,7 +7964,8 @@ void loop() {
     /* One sequential else-if chain handling:
     Button2 just pressed → start delay timer
     Button2 pressed and delay passed → start the feed motor ramp and the vacuum fan
-      (flush-blocking error codes refuse feed and replay the error LEDs)
+      (flush-blocking error codes refuse feed and replay the error LEDs;
+       mechanism not fully open refuses feed the same way flush is refused)
     Button2 pressed continuously → ramp/hold the feed motor and animate LEDs
     Button2 just released → stop the feed motor, start the fan timer, keep the vacuum fan running
     Fan timer active (< fanDuration) → keep the vacuum fan running
@@ -8030,6 +7999,17 @@ void loop() {
         if (!button2DisconnectAlertedForCurrentPress) {
           SerialBLE_println("Hardware not connected (thermistor open) - feed blocked");
           playHardwareNotConnectedAlert();
+          button2DisconnectAlertedForCurrentPress = true;
+        }
+        motors.setFeedMotorSpeed(0);
+        setVacuumFanSpeed(0);
+        fanRunning = false;
+        button2FeedStarted = false;
+        stopManualFeed();
+      } else if (digitalRead(microswitchOpenPin) != LOW) {
+        if (!button2DisconnectAlertedForCurrentPress) {
+          Serial.println("Feed blocked: mechanism not in open state");
+          SerialBLE_println("Feed blocked: mechanism not in open state");
           button2DisconnectAlertedForCurrentPress = true;
         }
         motors.setFeedMotorSpeed(0);
@@ -8137,7 +8117,7 @@ void loop() {
 
   serviceFanDutySchedule();
 
-  // Inactivity deep sleep: 5 minutes with no activity, wake on GPIO2 (controlPanelWake).
+  // Inactivity deep sleep: INACTIVITY_SLEEP_MS (5 minutes) with no activity, wake on GPIO2 (controlPanelWake).
   // Only enter when wake button is released (HIGH) so pin does not trigger immediate wake.
   // Blower is held off. Aux fan (GPIO18) is held at the scheduled level.
   // A timer wake is armed only when a transition is pending.
@@ -8163,30 +8143,11 @@ void loop() {
     shutdownBleForPowerDown("inactivity_deep_sleep");
     esp_task_wdt_reset();
     clearChargeHistory();
-    if (boardPins->sharedMotorPwm) {
-      // Version 2 cannot deep-sleep: WDI is not an LP GPIO, so it cannot pet.
-      lightSleepUntilButton();
-      if (ERROR_CODE != 0) {
-        displayErrorCodeLeds(ERROR_CODE);
-      }
-      if (!boardPins->gpio4IsHeaterFault) {
-        pinMode(boardPins->gpio4, OUTPUT);
-      }
-      pinMode(boardPins->fanDir, OUTPUT);
-      ledcAttach(boardPins->fanPwm, FAN_PWM_FREQ, FAN_PWM_RESOLUTION);
-      setVacuumFanSpeed(0);
-      is_device_connected = false;
-      old_device_connect = false;
-      serial_streaming_enabled = false;
-      bleEnabled = true;
-      server_setup(false);
-      lastActivityMillis = millis();
-      enableMechanismAndFeedDrivers();
-    } else {
-      enableDeepSleepWakeSources();
-      snapshotErrorCodeForDeepSleep();
-      esp_deep_sleep_start();
-    }
+    // Version 2 deep-sleeps too. The watchdog reset track is gone, so a missed
+    // WDI pet only holds the heater off. setup() pets again after wake.
+    enableDeepSleepWakeSources();
+    snapshotErrorCodeForDeepSleep();
+    esp_deep_sleep_start();
   }
 
   // Flush-only: refuse to keep heating/running if loop task is not on the TWDT.
@@ -8495,6 +8456,7 @@ void flushSequence() {
         }
         
         case5FeedExecuted = false; // Reset flag when entering case 5
+        clearCase5JamCloseGrace();
         mechanismMotorCurrentLogWindowStartMillis = currentMillis;
         mechanismMotorCurrentMaxInWindow = 0.0;
         setFlushStep(flushStep + 1);
@@ -8503,32 +8465,6 @@ void flushSequence() {
       break;
 
     case 5: {
-      if (mechanismMotorRunning && (currentMillis - motorStartMillis > maxOpeningTimeMs()) && ERROR_CODE == 0) {
-        SerialBLE_println("Mechanism close timeout in case 5");
-        const bool closeSwLow = (digitalRead(microswitchClosePin) == LOW);
-        const float mechanismMotorA = readMechanismMotorCurrent();
-        const char* cause = "switch_closed_high_current";
-        if (!closeSwLow && mechanismMotorA > MECHANISM_MOTOR_STALL_CURRENT_A) {
-          cause = "jam_stall";
-        } else if (!closeSwLow) {
-          cause = "switch_open_no_stall";
-        } else if (mechanismMotorA <= MECHANISM_MOTOR_STALL_CURRENT_A) {
-          cause = "switch_closed_low_current";
-        }
-        char msg[96];
-        snprintf(msg, sizeof(msg), "case5_timeout close_sw=%d mechanismMotorA=%.2f cause=%s",
-                 closeSwLow ? 1 : 0, mechanismMotorA, cause);
-        logError("runtime", 1, msg, false);
-        if (!closeSwLow && mechanismMotorA > MECHANISM_MOTOR_STALL_CURRENT_A) {
-          startCase5JamReopen();
-          return;
-        }
-        ERROR_CODE = 1;
-        stopEverything();
-        LEDErrorCode(ERROR_CODE);
-        return;
-      }
-
       // Check vacuum fan reverse timing in case 5 (where we wait for mechanism to close)
       // Check if it's time to start vacuum fan reverse (if not started yet and not completed)
       if (!vacuumFanReverseActive && !vacuumFanReverseCompleted && mechanismMotorCloseStartTime > 0) {
@@ -8566,32 +8502,28 @@ void flushSequence() {
           mechanismMotorCurrentMaxInWindow = 0.0;
         }
       
-      if (digitalRead(microswitchClosePin) == LOW) {
-        SerialBLE_println("Microswitch closed");
-        
-        // Only execute feed once per case 5
-        if (!case5FeedExecuted) {
+      const bool closeSwLow = (digitalRead(microswitchClosePin) == LOW);
+      const bool stalled = mechanismMotorCurrent > MECHANISM_MOTOR_STALL_CURRENT_A;
+      const bool pastDeadline = mechanismMotorRunning && ERROR_CODE == 0
+          && (currentMillis - motorStartMillis > maxOpeningTimeMs());
+      const bool graceElapsed = case5JamCloseGraceActive
+          && (currentMillis - case5JamCloseGraceStartMs >= CASE5_JAM_CLOSE_GRACE_MS);
+
+      if (closeSwLow && !case5FeedExecuted) {
         motors.setFeedMotorSpeed(-400);
-          SerialBLE_println("mechanism closed,feed to relieve strain ");
+        SerialBLE_println("mechanism closed,feed to relieve strain ");
         delay(300); // feed a bit longer
         motors.setFeedMotorSpeed(0);
-          case5FeedExecuted = true; // Mark as executed
-        }
-        
-        // Normal mode: stall current at the close switch is the sealed endstop, not a jam
-        if (mechanismMotorCurrent > MECHANISM_MOTOR_STALL_CURRENT_A) {
-          SerialBLE_println("Normal mode: Current > 0.5A confirmed");
+        case5FeedExecuted = true;
+      }
+
+      if (closeSwLow && stalled) {
+        clearCase5JamCloseGrace();
+        SerialBLE_println("Normal mode: Current > 0.5A confirmed");
         motors.setMechanismMotorSpeed(0);
-        setVacuumFanSpeed(0);  // Stop the vacuum fan
-        vacuumFanReverseActive = false;  // Clear vacuum fan reverse flag
-        mechanismMotorRunning = false; 
-        } else {
-          SerialBLE_println("Normal mode: Low current detected, waiting for current > 0.5A");
-          return; // Stay in case 5 until current threshold met
-        }
-        
-       
-        
+        setVacuumFanSpeed(0);
+        vacuumFanReverseActive = false;
+        mechanismMotorRunning = false;
         SerialBLE_println("switch closed, stop feeding and closing");
         SerialBLE_println("Mechanism closed — starting heat phase");
         mcp_digitalWrite(getLedPin(0), HIGH);
@@ -8602,6 +8534,25 @@ void flushSequence() {
         lastHeaterControlLogMillis = 0;
         stepStartMillis = currentMillis;
         setFlushStep(flushStep + 1);
+      } else if (case5JamCloseGraceActive) {
+        if (graceElapsed) {
+          SerialBLE_println("Case 5 jam close grace elapsed — reopening");
+          startCase5JamReopen();
+          return;
+        }
+      } else if (pastDeadline && !closeSwLow && stalled) {
+        logCase5CloseTimeout(false, mechanismMotorCurrent, "jam_stall");
+        SerialBLE_println("Case 5 jam stall — closing 1.5s more");
+        case5JamCloseGraceActive = true;
+        case5JamCloseGraceStartMs = currentMillis;
+      } else if (pastDeadline) {
+        logCase5CloseTimeout(closeSwLow, mechanismMotorCurrent,
+                             closeSwLow ? "switch_closed_low_current" : "switch_open_no_stall");
+        startCase5JamReopen();
+        return;
+      } else if (closeSwLow) {
+        SerialBLE_println("Normal mode: Low current detected, waiting for current > 0.5A");
+        return;
       }
       break;
     }
@@ -9491,11 +9442,17 @@ float readMainThermistorResistanceOhms() {
   return (voltage * knownResistor) / (3.3 - voltage);
 }
 
+// Single gate for flush/feed buttons, homing defer/retry, boot heater test, and
+// mid-flush ERROR 11. GPIO14 has 10 kΩ to 3.3 V (R7) and 10 kΩ into the pin (R6);
+// unplugged NTC sits at the rail; mid-scale is a connected divider, not undriven.
+// Internal pulls cannot drag that node; enabling them would skip the heater-current
+// test. GPIO14 is ADC2: radio timeout returns 0 counts → guard-low → 0 Ω (disconnected).
 bool isHardwareLikelyDisconnectedForUserAction() {
   if (testModeEnabled && usbThermOpen) {
     return true;
   }
-  return readMainThermistorResistanceOhms() > HARDWARE_DISCONNECT_RESISTANCE_OHMS;
+  float ohms = readMainThermistorResistanceOhms();
+  return ohms <= 0.0f || ohms > HARDWARE_DISCONNECT_RESISTANCE_OHMS;
 }
 
 uint16_t ledShadowThroughIndex(int highestOnIndex) {
@@ -9535,28 +9492,31 @@ void playHardwareNotConnectedAlert() {
   const int cycles = 3;
   const int onMs = 80;
   const int offMs = 80;
+  // One GPIOAB write. Per-pin digitalWrite read-modify-writes the port and
+  // can drop the pattern after writeGPIOAB has been used for the LED shadow.
+  uint16_t onMask = ledShadowAllOn();
 
   for (int cycle = 0; cycle < cycles; cycle++) {
-    for (int i = 0; i < totalLeds; i++) {
-      mcp_digitalWrite(getLedPin(i), HIGH);
+    if (mcpInitialized) {
+      mcp.writeGPIOAB(onMask);
     }
     digitalWrite(buzzerPin, HIGH);
     delay(onMs);
     feedTaskWatchdog();
 
-    for (int i = 0; i < totalLeds; i++) {
-      mcp_digitalWrite(getLedPin(i), LOW);
+    if (mcpInitialized) {
+      mcp.writeGPIOAB(0);
     }
     digitalWrite(buzzerPin, LOW);
     delay(offMs);
     feedTaskWatchdog();
   }
 
-  // Ensure alert outputs are off after the pattern completes.
   digitalWrite(buzzerPin, LOW);
-  for (int i = 0; i < totalLeds; i++) {
-    mcp_digitalWrite(getLedPin(i), LOW);
+  if (mcpInitialized) {
+    mcp.writeGPIOAB(0);
   }
+  controlPanelLedShadow = 0;
 }
 
 static int cmpUint32(const void* a, const void* b) {
@@ -10825,7 +10785,10 @@ void resetMotorHomingRetryState(const char* reason) {
 }
 
 bool canStartDeferredHomingRetry() {
-  return !motorHomingRetrySuppressed;
+  if (motorHomingRetrySuppressed || isHardwareLikelyDisconnectedForUserAction()) {
+    return false;
+  }
+  return true;
 }
 
 void recordMotorHomingFailure(uint8_t phase, unsigned long elapsedMs, int openSw, int closeSw, int mechanismMotorNfault) {
@@ -10861,6 +10824,7 @@ void recordMotorHomingFailure(uint8_t phase, unsigned long elapsedMs, int openSw
 }
 
 void abortMotorHomingOnTimeout(uint8_t phase) {
+  flushAfterHomingArmed = false;
   unsigned long elapsedMs = millis() - motorHomingPhaseStartMillis;
   int openSw = (digitalRead(microswitchOpenPin) == LOW) ? 1 : 0;
   int closeSw = (digitalRead(microswitchClosePin) == LOW) ? 1 : 0;
@@ -10890,7 +10854,7 @@ void abortMotorHomingOnTimeout(uint8_t phase) {
   motorHomingPhase = HOMING_IDLE;
 }
 
-void deferMotorHoming(const char* reason) {
+void deferMotorHoming(const char* reason, bool latchLowBatteryError) {
   resetMotorHomingRetryState(nullptr);
   motorHomingDeferred = true;
   if (reason) {
@@ -10909,8 +10873,10 @@ void deferMotorHoming(const char* reason) {
            (unsigned)(brownoutRtc.magic == BROWNOUT_RTC_MAGIC ? brownoutRtc.streak : 0));
   logPowerTestEvent("homing_defer", msg, true);
 
-  ERROR_CODE = 2;
-  LEDErrorCode(2);
+  if (latchLowBatteryError) {
+    ERROR_CODE = 2;
+    LEDErrorCode(2);
+  }
 }
 
 void clearMotorHomingDeferred() {
@@ -10931,8 +10897,10 @@ void applyLoadedMotorHomingDeferred() {
     return;
   }
   if (isHardwareLikelyDisconnectedForUserAction()) {
-    clearMotorHomingDeferred();
-    logPowerTestEvent("homing_defer", "cleared hw_disconnected", true);
+    if (strcmp(motorHomingDeferReason, "hw_disconnected") != 0) {
+      deferMotorHoming("hw_disconnected", false);
+    }
+    logPowerTestEvent("homing_defer", "persisted hw_disconnected", true);
     return;
   }
   // Latch ERROR 2 only while battery/brownout still blocks homing. A charged pack
@@ -11241,6 +11209,80 @@ void flushStartLEDAnimation() {
   }
 }
 
+HeldFlushResult commitHeldFlush() {
+  flushAfterHomingArmed = false;
+  if (!isFlushAllowedByBattery(true)) {
+    if (batteryAdcReadFailed) {
+      logFlushAbortedBatteryAdc("flush_button");
+      showBatteryLevelFeedback(batteryAssessment.usablePercent, false);
+      button1DisconnectAlertedForCurrentPress = true;
+      button1Held = false;
+      button1DelayActive = false;
+      return HELD_FLUSH_BLOCKED_YIELD;
+    }
+    char blockMsg[96];
+    snprintf(blockMsg, sizeof(blockMsg),
+             "Flush blocked: usable=%d%% threshold=%d%% vIdle=%.2f vLoad=%.2f",
+             batteryAssessment.usablePercent,
+             batteryThreshold,
+             batteryAssessment.vIdle,
+             batteryAssessment.vLoadWorst);
+    Serial.println(blockMsg);
+    SerialBLE_println(blockMsg);
+    streamBatteryAssessReport("flush_blocked");
+    showBatteryLevelFeedback(batteryAssessment.usablePercent, false);
+    button1DisconnectAlertedForCurrentPress = true;
+    button1Held = false;
+    button1DelayActive = false;
+    return HELD_FLUSH_BLOCKED_YIELD;
+  }
+
+  if (isBlockingFlushError(ERROR_CODE)) {
+    if (!button1DisconnectAlertedForCurrentPress) {
+      char blockMsg[48];
+      snprintf(blockMsg, sizeof(blockMsg), "Flush blocked: error_code=%d", ERROR_CODE);
+      Serial.println(blockMsg);
+      SerialBLE_println(blockMsg);
+      logFlushEvent("flush_event", ERROR_CODE, "blocked_latched_error", true);
+      displayErrorCodeLeds(ERROR_CODE);
+      button1DisconnectAlertedForCurrentPress = true;
+    }
+    button1Held = false;
+    button1DelayActive = false;
+    return HELD_FLUSH_BLOCKED_YIELD;
+  }
+
+  cutBag = true;
+  if (usbTestButton1) {
+    // Drop the simulated hold once the flush is committed so the next
+    // loop does not treat it as a cancel.
+    usbTestButton1 = false;
+    Serial.println("BUTTON:1:0");
+  }
+  SerialBLE_println("Cut Bag mode enabled!");
+  Serial.printf("DEBUG: cutBag set to true, hold time: %lu ms\n", millis() - button1HoldStartTime);
+  flushStartLEDAnimation();
+
+  SerialBLE_println("Starting flush sequence with cut bag enabled");
+
+  calculateSequenceTiming();
+  ledIndex = totalLeds - 1;
+  controlPanelLedShadow = ledShadowThroughIndex(ledIndex);
+  clockwise = true;
+  ledLastUpdateMillis = millis();
+
+  flushStep = 0;
+  isFlushing = true;
+  applyAuxFanOutput(true);
+  logFlushEvent("flush_event", 0, "start", false);
+  flushCancelArmed = false;
+  button1Held = false;
+  button1DelayActive = false;
+  button2DelayActive = false;
+  flushStartMillis = millis();
+  return HELD_FLUSH_STARTED;
+}
+
 void updateFlushCompleteLedCue(unsigned long elapsedMs) {
   const unsigned long stepMs = 40;
   int phase = (int)(elapsedMs / stepMs);
@@ -11310,6 +11352,10 @@ void stopFlushActiveOperations() {
   if (case5JamReopenActive) {
     motors.setMechanismMotorSpeed(0);
     clearCase5JamReopenState();
+  }
+  if (case5JamCloseGraceActive) {
+    motors.setMechanismMotorSpeed(0);
+    clearCase5JamCloseGrace();
   }
   if (case6CutMotorRunning) {
     motors.setMechanismMotorSpeed(0);
@@ -11442,6 +11488,7 @@ void stopEverything() {
   isFlushing = false;
   setFlushStep(0, false);
   flushCancelArmed = false;
+  flushAfterHomingArmed = false;
   cancelRecoveryHomingPending = false;
   flushCancelRecoveryActive = false;
   cutBag = false;
@@ -11882,6 +11929,7 @@ void updateMotorHoming() {
           if (motorHomingDeferred) {
             recordMotorHomingFailure(motorHomingPhase, elapsedMs, openSw, closeSw, mechanismMotorNfault);
           }
+          flushAfterHomingArmed = false;
           startMechanismMotorJamReverse(400);
           motorHomingActive = false;
           motorHomingPhase = HOMING_IDLE;
@@ -11927,7 +11975,10 @@ void updateMotorHoming() {
           clearMotorHomingDeferred();
         }
         if (cancelRecoveryHomingPending) {
+          flushAfterHomingArmed = false;
           completeCancelRecoveryReady();
+        } else if (flushAfterHomingArmed) {
+          commitHeldFlush();
         }
       } else if (ERROR_CODE == 0 && isMechanismMotorOpenStallDetected(motorHomingPhaseStartMillis)) {
         unsigned long elapsedMs = millis() - motorHomingPhaseStartMillis;
@@ -11938,6 +11989,7 @@ void updateMotorHoming() {
         if (motorHomingDeferred) {
           recordMotorHomingFailure(motorHomingPhase, elapsedMs, openSw, closeSw, mechanismMotorNfault);
         }
+        flushAfterHomingArmed = false;
         startMechanismMotorJamReverse(-400);
         motorHomingActive = false;
         motorHomingPhase = HOMING_IDLE;
@@ -11946,6 +11998,7 @@ void updateMotorHoming() {
       break;
     }
     default:
+      flushAfterHomingArmed = false;
       motorHomingActive = false;
       motorHomingPhase = HOMING_IDLE;
       break;
@@ -12319,135 +12372,6 @@ void enableDeepSleepWakeSources() {
   }
 }
 
-void petSleepWatchdog(uint64_t& lastPetUs) {
-  petMainBoardWatchdog(nullptr);
-  lastPetUs = mainBoardWatchdogLastPetUs();
-}
-
-// ext0 is level triggered. One low sample during a pet wake is not a press.
-// 10 ms matches TEST_SLEEP_BUTTONS. 10 us is one sample and wakes on a glitch.
-bool panelWakeHeldLow(uint64_t& lastPetUs) {
-  if (rtc_gpio_get_level((gpio_num_t)controlPanelWake) != 0) {
-    return false;
-  }
-  uint64_t startUs = esp_clk_rtc_time();
-  while (esp_clk_rtc_time() - startUs < 10000) {
-    if (esp_clk_rtc_time() - lastPetUs >= MAIN_BOARD_WDT_PET_US) {
-      petSleepWatchdog(lastPetUs);
-    }
-    if (rtc_gpio_get_level((gpio_num_t)controlPanelWake) != 0) {
-      return false;
-    }
-  }
-  return true;
-}
-
-void updateHeldAuxFanLevel() {
-  int auxLevel = (rtcFanOutputOn != 0) ? 1 : 0;
-  gpio_hold_dis((gpio_num_t)auxFanPin);
-  gpio_set_level((gpio_num_t)auxFanPin, auxLevel);
-  gpio_hold_en((gpio_num_t)auxFanPin);
-  lastAuxFanLevel = auxLevel ? HIGH : LOW;
-}
-
-void lightSleepUntilButton() {
-  // Light sleep stops esp_timer, so this path pets WDI itself and must not
-  // also run the periodic pet. A second falling edge in the close window resets the board.
-  pinMode(controlPanelWake, INPUT_PULLUP);
-  if (digitalRead(controlPanelWake) == LOW) {
-    releaseFanPinsFromDeepSleepHold();
-    return;
-  }
-
-  stopMainBoardWatchdog();
-  uint64_t lastPetUs = mainBoardWatchdogLastPetUs();
-  if (lastPetUs == 0) {
-    petSleepWatchdog(lastPetUs);
-  }
-
-  rtc_gpio_init((gpio_num_t)controlPanelWake);
-  rtc_gpio_set_direction((gpio_num_t)controlPanelWake, RTC_GPIO_MODE_INPUT_ONLY);
-  rtc_gpio_pulldown_dis((gpio_num_t)controlPanelWake);
-  rtc_gpio_pullup_en((gpio_num_t)controlPanelWake);
-
-  uint64_t settleStartUs = esp_clk_rtc_time();
-  while (esp_clk_rtc_time() - settleStartUs < 5000) {
-    if (esp_clk_rtc_time() - lastPetUs >= MAIN_BOARD_WDT_PET_US) {
-      petSleepWatchdog(lastPetUs);
-    }
-    feedTaskWatchdog();
-  }
-
-  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-  esp_sleep_enable_ext0_wakeup((gpio_num_t)controlPanelWake, 0);
-
-  while (!panelWakeHeldLow(lastPetUs)) {
-    feedTaskWatchdog();
-    uint64_t sincePetUs = esp_clk_rtc_time() - lastPetUs;
-    if (sincePetUs >= MAIN_BOARD_WDT_PET_US) {
-      petSleepWatchdog(lastPetUs);
-      continue;
-    }
-    if (rtcFanDeadlineUs != 0 && fanDutyNowUs() >= rtcFanDeadlineUs) {
-      advanceFanDutyPhase();
-      updateHeldAuxFanLevel();
-      continue;
-    }
-
-    uint64_t remainPetUs = MAIN_BOARD_WDT_PET_US - sincePetUs;
-    uint64_t sliceUs = remainPetUs;
-    bool fanSooner = false;
-    if (rtcFanDeadlineUs != 0) {
-      uint64_t nowFanUs = fanDutyNowUs();
-      if (rtcFanDeadlineUs > nowFanUs) {
-        uint64_t remainFanUs = rtcFanDeadlineUs - nowFanUs;
-        if (remainFanUs < sliceUs) {
-          sliceUs = remainFanUs;
-          fanSooner = true;
-        }
-      }
-    }
-
-    uint64_t sleepUs = sliceUs;
-    if (!fanSooner && sleepUs > 2000) {
-      sleepUs -= 2000;
-    }
-    if (sleepUs >= 5000 && esp_sleep_enable_timer_wakeup(sleepUs) == ESP_OK) {
-      esp_light_sleep_start();
-      continue;
-    }
-
-    while (esp_clk_rtc_time() - lastPetUs < MAIN_BOARD_WDT_PET_US) {
-      if (panelWakeHeldLow(lastPetUs)) {
-        break;
-      }
-      if (rtcFanDeadlineUs != 0 && fanDutyNowUs() >= rtcFanDeadlineUs) {
-        break;
-      }
-    }
-    if (panelWakeHeldLow(lastPetUs)) {
-      break;
-    }
-    if (rtcFanDeadlineUs != 0 && fanDutyNowUs() >= rtcFanDeadlineUs) {
-      advanceFanDutyPhase();
-      updateHeldAuxFanLevel();
-      continue;
-    }
-    petSleepWatchdog(lastPetUs);
-  }
-
-  releaseFanPinsFromDeepSleepHold();
-  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-  rtc_gpio_deinit((gpio_num_t)controlPanelWake);
-  pinMode(controlPanelWake, INPUT_PULLUP);
-  // Do not pulse WDI inside the close window of the last pet. The restarted
-  // timer's first edge is one period later.
-  if (esp_clk_rtc_time() - lastPetUs >= 10000) {
-    petSleepWatchdog(lastPetUs);
-  }
-  startMainBoardWatchdog();
-}
-
 bool fanDutyTimerWakeContinueSleep() {
   if (!rtcFanScheduleValid) {
     return false;
@@ -12565,11 +12489,13 @@ void startMechanismMotorJamReverse(int lastSpeed) {
 static void finishMechanismMotorJamReverse() {
   motors.setMechanismMotorSpeed(0);
   mechanismMotorRunning = false;
-  bool doAbort = (ERROR_CODE == 0);
+  bool latchError = (ERROR_CODE == 0);
   clearMechanismMotorJamReverseState();
-  if (doAbort) {
-    SerialBLE_println("Mechanism motor jam reverse complete");
+  if (latchError) {
     ERROR_CODE = 1;
+  }
+  if (latchError || ERROR_CODE == 1) {
+    SerialBLE_println("Mechanism motor jam reverse complete");
     stopEverything();
     LEDErrorCode(ERROR_CODE);
   }
@@ -12593,15 +12519,33 @@ void updateMechanismMotorJamReverse() {
   }
 }
 
+void clearCase5JamCloseGrace() {
+  case5JamCloseGraceActive = false;
+  case5JamCloseGraceStartMs = 0;
+}
+
+void logCase5CloseTimeout(bool closeSwLow, float mechanismMotorA, const char* cause) {
+  SerialBLE_println("Mechanism close timeout in case 5");
+  char msg[96];
+  snprintf(msg, sizeof(msg), "case5_timeout close_sw=%d mechanismMotorA=%.2f cause=%s",
+           closeSwLow ? 1 : 0, mechanismMotorA, cause);
+  logError("runtime", 1, msg, false);
+}
+
 void clearCase5JamReopenState() {
   case5JamReopenActive = false;
   case5JamReopenStartMs = 0;
   mechanismMotorOpenStallHighSinceMs = 0;
+  clearCase5JamCloseGrace();
 }
 
 void startCase5JamReopen() {
   if (case5JamReopenActive) {
     return;
+  }
+  clearCase5JamCloseGrace();
+  if (ERROR_CODE == 0) {
+    ERROR_CODE = 1;
   }
   motors.setFeedMotorSpeed(0);
   setVacuumFanSpeed(0);
@@ -12618,12 +12562,12 @@ static void finishCase5JamReopenAtOpen() {
   motors.setMechanismMotorSpeed(0);
   mechanismMotorRunning = false;
   clearCase5JamReopenState();
+  SerialBLE_println("Case 5 jam reopen reached open switch");
   if (ERROR_CODE == 0) {
-    SerialBLE_println("Case 5 jam reopen reached open switch");
     ERROR_CODE = 1;
-    stopEverything();
-    LEDErrorCode(ERROR_CODE);
   }
+  stopEverything();
+  LEDErrorCode(ERROR_CODE);
 }
 
 void updateCase5JamReopen() {
@@ -12918,7 +12862,9 @@ unsigned long lastSerialFlush = 0;
 // Write command/param response to response channel (fea4) for client to read
 void writeResponseToChannel(const String& response) {
   if (bleEnabled && is_device_connected && response_characteristic) {
-    response_characteristic->setValue(response.c_str());
+    // c_str() builds a temporary String that stops at the first 0x00, so the
+    // LOGS length field no longer matches and the app aborts the download.
+    response_characteristic->setValue(response);
   }
 }
 
