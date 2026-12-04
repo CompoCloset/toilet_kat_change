@@ -66,9 +66,10 @@ const int heaterCurrentPin = 12; // GPIO12 (HS_OUT) - Heater current sense outpu
 // Battery voltage monitoring
 const int batteryVoltagePin = 10;  // GPIO10 (VMON) - Battery voltage monitoring
 const int batteryTempPin = 5;      // GPIO5 (B_TEMP) - Battery temperature monitoring
-// Fixed leg of the B_TEMP divider. No schematic is in the repo; this is the
-// 10 kΩ already used by the previous beta conversion.
-// Formula below treats the NTC as the upper leg: 3.3V -> NTC -> GPIO5 -> 10k -> GND.
+// V5.1 B_TEMP divider, same arrangement as the heater thermistor.
+// 3.3V -> R14 10k pull-up -> NTC to GND (J1 pin 2 to pin 1).
+// R9 10k series into GPIO5, C26 10nF to GND. R9 does not drop DC.
+// An unplugged NTC sits at the 3.3V rail.
 constexpr float kBatteryTempFixedOhms = 10000.0f;
 constexpr int kBatteryTempAdcSamples = 8;
 // ESP32-S3 ADC: trimmed mean of oneshots; drop outliers then average
@@ -326,14 +327,14 @@ struct HWCFGConfigStore {
 #  if __has_include("software_version_build.h")
 #    include "software_version_build.h"
 #  else
-const char* SOFTWARE_VERSION_NUMBER = "4.3.4";
+const char* SOFTWARE_VERSION_NUMBER = "4.3.5";
 const char* FACTORY_SOFTWARE_DATE = "2026-12-03";
-const char* SOFTWARE_BUILD_DATE = "2026-12-03";  // YYYY-MM-DD — update with each build
+const char* SOFTWARE_BUILD_DATE = "2026-12-04";  // YYYY-MM-DD — update with each build
 #  endif
 #else
-const char* SOFTWARE_VERSION_NUMBER = "4.3.4";
+const char* SOFTWARE_VERSION_NUMBER = "4.3.5";
 const char* FACTORY_SOFTWARE_DATE = "2026-12-03";
-const char* SOFTWARE_BUILD_DATE = "2026-12-03";  // YYYY-MM-DD — update with each build
+const char* SOFTWARE_BUILD_DATE = "2026-12-04";  // YYYY-MM-DD — update with each build
 #endif
 
 // Forward declarations
@@ -2418,6 +2419,9 @@ void server_setup(bool includeOTA = false) {
   Serial.println("Setting up Bluetooth Low Energy.");
   // Create a BLE Device
   BLEDevice::init("ESP32 Toilet");
+  // 517 is the BLE ATT maximum. Payload is MTU-3 (514), which holds one 512-byte OTA chunk.
+  esp_err_t mtuErr = BLEDevice::setMTU(517);
+  Serial.printf("BLE MTU set to %u (%s)\n", BLEDevice::getMTU(), esp_err_to_name(mtuErr));
   
   // Set up the BLE Device as a server
   wdtCheckpoint();
@@ -11028,24 +11032,28 @@ bool sampleBatteryTemperature(BatteryTempSample* out) {
   out->valid = false;
   out->error = "RANGE";
 
-  // Near the rails the divider is open or shorted. Do not divide by ~0.
-  if (voltage <= 0.02f) {
-    out->error = "OPEN";
-    return false;
-  }
-  if (voltage >= 3.28f) {
+  // Same rails as the heater thermistor. High rail is an open NTC (no pack).
+  // Low rail is a shorted NTC. Do not divide by ~0.
+  if (voltage <= THERMISTOR_VOLTAGE_GUARD_V) {
     out->error = "SHORT";
     return false;
   }
+  if (voltage >= (3.3f - THERMISTOR_VOLTAGE_GUARD_V)) {
+    out->error = "OPEN";
+    return false;
+  }
 
-  // 3.3V -> NTC -> GPIO5 -> kBatteryTempFixedOhms -> GND
-  float resistance = kBatteryTempFixedOhms * (3.3f - voltage) / voltage;
+  // 3.3V -> R14 -> NTC -> GND. GPIO5 reads the NTC top through R9.
+  float resistance = kBatteryTempFixedOhms * voltage / (3.3f - voltage);
   out->resistanceOhms = resistance;
 
   float tempC = NAN;
-  if (!batteryTempCFromKohm(resistance / 1000.0f, &tempC)) {
+  float resistanceKohm = resistance / 1000.0f;
+  if (!batteryTempCFromKohm(resistanceKohm, &tempC)) {
     out->tempC = tempC;
-    out->error = "RANGE";
+    // Colder than the table (past -45 C) is an open thermistor. A hot-side
+    // rejection is still a connected pack with a bad reading.
+    out->error = (resistanceKohm >= kBattNtcCenterKohm[0]) ? "OPEN" : "RANGE";
     return false;
   }
   out->tempC = tempC;

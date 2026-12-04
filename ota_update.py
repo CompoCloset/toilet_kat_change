@@ -40,8 +40,18 @@ CHARACTERISTIC_UUID = COMMAND_CHARACTERISTIC_UUID
 SERIAL_CHARACTERISTIC_UUID = "c327b077-560f-46a1-8f35-b4ab0332fea1"
 OTA_ENABLE_WAIT_S = 4.0
 
-# BLE MTU is typically 20-512 bytes, we'll use 400 bytes per chunk for safety
-CHUNK_SIZE = 512
+# Same transfer limits as CompoCloset-S1-app/lib/firmwareOta.ts.
+REQUESTED_MTU = 517
+DEFAULT_CHUNK_SIZE = 512
+FALLBACK_CHUNK_SIZE = 200
+MIN_CHUNK_SIZE = 64
+CHUNK_SIZES = (DEFAULT_CHUNK_SIZE, FALLBACK_CHUNK_SIZE, MIN_CHUNK_SIZE)
+CHUNK_DELAY_S = 0.05
+TRANSFER_STATUS_CHECK_EVERY_CHUNKS = 25
+PROGRESS_CONFIRM_TIMEOUT_S = 30.0
+# Host percent may lead the board's UPDATE_PROGRESS notifications by this much.
+# Past that, the transfer is aborted instead of sending the rest of the image.
+DEVICE_PROGRESS_MAX_LAG = 2
 
 class OTAUpdater:
     def __init__(
@@ -53,6 +63,8 @@ class OTAUpdater:
         self.connected = False
         self.update_progress = 0
         self.device_progress = 0
+        self.chunk_size = DEFAULT_CHUNK_SIZE
+        self.negotiated_mtu: Optional[int] = None
         self._log = log or (lambda msg: print(msg, flush=True))
         self.tracker = tracker
         self.address: Optional[str] = None
@@ -94,8 +106,12 @@ class OTAUpdater:
             if "UPDATE_PROGRESS:" in message:
                 # Extract progress percentage
                 progress_str = message.split(":")[1]
-                self.device_progress = int(progress_str)
-                self.log(f"Device progress: {self.device_progress}%")
+                progress = int(progress_str)
+                if progress != self.device_progress:
+                    self.device_progress = progress
+                    self.log(f"Device progress: {self.device_progress}%")
+                else:
+                    self.device_progress = progress
             elif "UPDATE_" in message:
                 self.log(f"Device status: {message}")
         except Exception as e:
@@ -129,6 +145,14 @@ class OTAUpdater:
                 self.address = address
                 self.connected = True
                 self._set_state("connected", address)
+
+                await self._request_app_mtu()
+                mtu = self.negotiated_mtu
+                self.chunk_size = self._chunk_size_for_mtu(mtu)
+                self.log(
+                    f"[ble] negotiated MTU={mtu}; chunk size {self.chunk_size} "
+                    f"(app ladder {CHUNK_SIZES})"
+                )
 
                 try:
                     await self.client.start_notify(VERSION_CHARACTERISTIC_UUID, self.notification_handler)
@@ -308,6 +332,59 @@ class OTAUpdater:
                     return False
         return False
     
+    async def _request_app_mtu(self) -> None:
+        """Request the same MTU as the app (517). Keep the link MTU if the stack refuses."""
+        if not self.client:
+            return
+        try:
+            negotiated = await self.client.exchange_mtu(REQUESTED_MTU)
+            if isinstance(negotiated, int) and negotiated > 0:
+                self.negotiated_mtu = negotiated
+        except Exception as exc:
+            self.log(f"[ble] MTU request {REQUESTED_MTU} skipped: {exc}")
+        if self.negotiated_mtu is None:
+            mtu = getattr(self.client, "mtu_size", None)
+            self.negotiated_mtu = int(mtu) if isinstance(mtu, int) and mtu > 0 else None
+
+    @staticmethod
+    def _chunk_size_for_mtu(mtu: Optional[int]) -> int:
+        """Largest app chunk size that fits in one write (MTU minus the 3-byte ATT header)."""
+        payload = (mtu - 3) if mtu and mtu > 3 else MIN_CHUNK_SIZE
+        for size in CHUNK_SIZES:
+            if size <= payload:
+                return size
+        return MIN_CHUNK_SIZE
+
+    @staticmethod
+    def _smaller_chunk_size(chunk_size: int) -> Optional[int]:
+        if chunk_size > FALLBACK_CHUNK_SIZE:
+            return FALLBACK_CHUNK_SIZE
+        if chunk_size > MIN_CHUNK_SIZE:
+            return MIN_CHUNK_SIZE
+        return None
+
+    @staticmethod
+    def _is_link_dead(exc: Exception) -> bool:
+        text = str(exc).lower()
+        return any(
+            token in text
+            for token in ("disconnect", "canceled", "cancelled", "not connected")
+        )
+
+    @staticmethod
+    def _transfer_status_error(status: str) -> Optional[str]:
+        if status.startswith("UPDATE_ERROR:") or status.startswith("UPDATE_VALIDATION_FAILED"):
+            return status
+        if "UPDATE_TIMEOUT" in status:
+            return status
+        return None
+
+    async def _read_transfer_status(self) -> Optional[str]:
+        if not self.client:
+            return None
+        data = await self.client.read_gatt_char(UPDATE_CHARACTERISTIC_UUID)
+        return data.decode("utf-8", errors="replace").strip()
+
     async def send_firmware_size(self, size: int) -> bool:
         """Send firmware size metadata"""
         if not self._require_connected("SIZE"):
@@ -327,43 +404,101 @@ class OTAUpdater:
     async def send_firmware_chunks(
         self, firmware_data: bytes, md5_hash: str, heartbeat=None
     ) -> bool:
-        """Send firmware in chunks"""
+        """Send firmware in chunks, using the app's size ladder and progress checks."""
         if not self._require_connected("firmware_transfer"):
             return False
 
         total_size = len(firmware_data)
+        bytes_sent = 0
         chunks_sent = 0
-        total_chunks = (total_size + CHUNK_SIZE - 1) // CHUNK_SIZE
-        self._set_state("ota_transfer", f"0/{total_chunks} chunks")
-
-        self.log(f"[ota] TRANSFER begin: {total_chunks} chunks, {total_size} bytes")
+        chunk_size = self.chunk_size
+        self._set_state("ota_transfer", f"0/{total_size} bytes")
+        self.log(
+            f"[ota] TRANSFER begin: {total_size} bytes, chunk size {chunk_size}"
+        )
 
         try:
-            for i in range(0, total_size, CHUNK_SIZE):
+            while bytes_sent < total_size:
                 if not self._require_connected("firmware_chunk"):
                     return False
-                chunk = firmware_data[i:i + CHUNK_SIZE]
-                await self.client.write_gatt_char(UPDATE_CHARACTERISTIC_UUID, chunk)
-                chunks_sent += 1
+                chunk = firmware_data[bytes_sent:bytes_sent + chunk_size]
+                try:
+                    await self.client.write_gatt_char(UPDATE_CHARACTERISTIC_UUID, chunk)
+                except Exception as exc:
+                    if self._is_link_dead(exc) or not self._require_connected("firmware_chunk"):
+                        self._fail("firmware_transfer", str(exc))
+                        return False
+                    smaller = self._smaller_chunk_size(chunk_size)
+                    if smaller is None:
+                        self._fail("firmware_transfer", f"chunk write failed at {chunk_size} bytes: {exc}")
+                        return False
+                    self.log(
+                        f"[ota] chunk write failed at {chunk_size} bytes ({exc}); "
+                        f"falling back to {smaller}"
+                    )
+                    chunk_size = smaller
+                    self.chunk_size = smaller
+                    continue
 
-                progress = (chunks_sent * 100) // total_chunks
+                bytes_sent += len(chunk)
+                chunks_sent += 1
+                progress = (bytes_sent * 100) // total_size
+                if progress > self.device_progress + DEVICE_PROGRESS_MAX_LAG:
+                    self._fail(
+                        "firmware_transfer",
+                        f"device progress stalled at {self.device_progress}% "
+                        f"while host reached {progress}%",
+                    )
+                    return False
                 if progress != self.update_progress:
                     self.update_progress = progress
-                    self._set_state("ota_transfer", f"{chunks_sent}/{total_chunks} ({progress}%)")
-                    self.log(f"[ota] TRANSFER {progress}% ({chunks_sent}/{total_chunks} chunks)")
+                    self._set_state(
+                        "ota_transfer",
+                        f"{bytes_sent}/{total_size} bytes ({progress}%) chunk={chunk_size}",
+                    )
+                    self.log(
+                        f"[ota] TRANSFER {progress}% ({bytes_sent}/{total_size} bytes, "
+                        f"chunk {chunk_size})"
+                    )
+
+                if chunks_sent % TRANSFER_STATUS_CHECK_EVERY_CHUNKS == 0:
+                    status = await self._read_transfer_status()
+                    if status:
+                        self.log(f"[ota] transfer status: {status}")
+                        status_error = self._transfer_status_error(status)
+                        if status_error:
+                            self._fail("firmware_transfer", status_error)
+                            return False
 
                 if heartbeat is not None and chunks_sent % 100 == 0:
                     await heartbeat.maybe_emit_async()
 
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(CHUNK_DELAY_S)
+
+            self.log(
+                f"[ota] TRANSFER bytes sent; waiting up to {PROGRESS_CONFIRM_TIMEOUT_S:.0f}s "
+                f"for device progress 100% (now {self.device_progress}%)"
+            )
+            deadline = time.monotonic() + PROGRESS_CONFIRM_TIMEOUT_S
+            while self.device_progress < 100 and time.monotonic() < deadline:
+                if not self._require_connected("firmware_progress"):
+                    return False
+                await asyncio.sleep(0.5)
+            if self.device_progress < 100:
+                self._fail(
+                    "firmware_transfer",
+                    f"device progress {self.device_progress}% did not reach 100% "
+                    f"within {PROGRESS_CONFIRM_TIMEOUT_S:.0f}s",
+                )
+                return False
 
             if not self._require_connected("firmware_md5"):
                 return False
             self.log("[ota] TRANSFER sending MD5...")
-            md5_msg = f"MD5:{md5_hash}".encode('utf-8')
+            md5_msg = f"MD5:{md5_hash}".encode("utf-8")
             await self.client.write_gatt_char(UPDATE_CHARACTERISTIC_UUID, md5_msg)
             await asyncio.sleep(0.5)
-            
+
             self.log("[ota] TRANSFER complete; all chunks sent")
             return True
         except Exception as e:

@@ -59,7 +59,7 @@ python scripts/run_ota_regression.py `
   --factory-merged FACTORY_BINARIES\20261105_4.3.3.bin
 ```
 
-Fast mode is the iteration pass. Full mode (no `--fast`) is the release gate: every OTA and the first rollback go over BLE.
+Fast mode is the iteration pass: BLE through the second rollback, then USB simulation. Full mode (no `--fast`) is the release gate: every OTA and both rollbacks go over BLE.
 
 The `4.3.3` rollout is a same-version roll-forward. The factory image and the OTA builds come from the same source, so there is no newer product version. The harness logs that and continues. Slot identity is the suffix: factory `4.3.3`, then `4.3.3-regA` / `4.3.3-regB`. A later release whose merged image is older than the source version is a normal roll-forward and needs no extra flag.
 
@@ -142,7 +142,7 @@ Step mapping:
 | Flash Factory | USB write of the full SARAH merged image | `factory` | factory binary |
 | OTA1 | BLE OTA | `ota_0` | OTA1 binary |
 | OTA2 | BLE OTA | `ota_1` | OTA2 binary |
-| Rollback | BLE `OTA_ROLLBACK_PREVIOUS` / serial sim (`--fast`) | `ota_0` | OTA1 binary |
+| Rollback | BLE `OTA_ROLLBACK_PREVIOUS` | `ota_0` | OTA1 binary |
 | Second rollback | BLE `OTA_ROLLBACK_PREVIOUS` again | `ota_0` | OTA1 binary; command rejected |
 | OTA3 | BLE OTA / serial sim (`--fast`) | `ota_1` | OTA3 binary |
 | OTA4 | BLE OTA / serial sim (`--fast`) | `ota_0` | OTA4 binary |
@@ -151,14 +151,14 @@ Step mapping:
 
 ## Fast Mode (`--fast`)
 
-Use fast mode for day-to-day iteration. It keeps the same partition sequence but only performs **two real BLE OTA transfers** (OTA1 and OTA2). The first rollback, OTA3–OTA5, and factory reset are simulated by writing the target slot over USB and setting `otadata`. The second rollback is a real BLE command in both modes.
+Use fast mode for day-to-day iteration. It keeps the same partition sequence. Steps through `rollback_previous_repeat` are real BLE: OTA1, OTA2, the first `OTA_ROLLBACK_PREVIOUS`, and the rejected second rollback. OTA3–OTA5 and factory reset are simulated by writing the target slot over USB and setting `otadata`.
 
 | Step | Full mode | Fast mode |
 |------|-----------|-----------|
 | Flash Factory | USB full SARAH merged image | USB full SARAH merged image |
 | OTA1 | BLE | BLE |
 | OTA2 | BLE | BLE |
-| Rollback | BLE `OTA_ROLLBACK_PREVIOUS` | USB otadata boot to `ota_0` |
+| Rollback | BLE `OTA_ROLLBACK_PREVIOUS` | BLE `OTA_ROLLBACK_PREVIOUS` |
 | Second rollback | BLE `OTA_ROLLBACK_PREVIOUS` rejected with `ALREADY_ON_TARGET` | Same BLE rejection; slot stays `ota_0` |
 | OTA3 | BLE | USB flash `ota_1` + otadata |
 | OTA4 | BLE | USB flash `ota_0` + otadata |
@@ -170,13 +170,13 @@ Use fast mode for day-to-day iteration. It keeps the same partition sequence but
 - Partition boot path and version identity after each hop
 - BLE connectivity and boot health diagnostics
 - Real BLE OTA transport for OTA1 and OTA2 (including `pending=0`)
+- BLE `OTA_ROLLBACK_PREVIOUS` back to the OTA1 slot, including rollback diagnostics
 - The second `OTA_ROLLBACK_PREVIOUS` is rejected with `OTA_ROLLBACK_ERR:ALREADY_ON_TARGET` and the slot stays `ota_0`
 
 ### Fast mode does not validate
 
 - BLE OTA transport for OTA3–OTA5
-- The first BLE rollback and the factory-reset command
-- NVS rollback diagnostics on simulated rollback steps
+- The BLE factory-reset command
 
 Use **full mode** (no `--fast`) as the pre-release deployment gate.
 
@@ -185,12 +185,12 @@ Use **full mode** (no `--fast`) as the pre-release deployment gate.
 The run **passes** only if all checks succeed:
 
 - Factory USB flash completes without `esptool` errors.
-- Every OTA transfer completes and the device reboots cleanly (full mode: all five; fast mode: OTA1 and OTA2 only).
+- Every OTA transfer completes and the device reboots cleanly (full mode: all five; fast mode: OTA1 and OTA2 over BLE, OTA3–OTA5 over USB).
 - Observed partition sequence matches the table above.
 - Each step reports the expected `SW` / `Build` identity (from manifest or auto-build manifest).
 - Version evolution table in the report shows PASS for every hop.
 - OTA pending verification clears (`GET_OTA_DIAG` shows `pending=0`) after each **BLE** OTA step.
-- Manual rollback returns to the previous OTA slot and diagnostics/logs reflect a rollback event (**full mode only**).
+- Manual rollback returns to the previous OTA slot and diagnostics/logs reflect a rollback event (full mode and fast mode).
 - A second `OTA_ROLLBACK_PREVIOUS`, sent immediately after that return, is rejected with `OTA_ROLLBACK_ERR:ALREADY_ON_TARGET` and the board stays on `ota_0` (full mode and fast mode).
 - Factory rollback returns to `factory` and BLE remains connectable.
 - No `UPDATE_ERROR`, MD5 mismatch, panic, watchdog, brownout, or unexpected partition is observed.
@@ -228,7 +228,7 @@ python scripts/run_ota_regression.py `
   --fast
 ```
 
-Fast mode still sends the second rollback over BLE. DEV mode auto-grants trust, so there is no button prompt. The first rollback and factory reset stay serial-simulated.
+Fast mode sends both rollback commands over BLE. DEV mode auto-grants trust, so there is no button prompt. OTA3, OTA4, factory reset, and OTA5 stay serial-simulated.
 
 ### Manual manifest CLI
 
@@ -276,7 +276,7 @@ python scripts/run_ota_regression.py --auto-build --dry-run
 3. Keep phone apps disconnected from the toilet during the run.
 4. Allow ~30 s for cold boot before the first BLE connection after power-on.
 
-**Fast mode** sends the second rollback over BLE. DEV mode auto-grants trust for that command. The first rollback and factory reset stay serial-simulated and do not prompt.
+**Fast mode** sends both rollback commands over BLE. DEV mode auto-grants trust, so there is no button prompt. Factory reset stays serial-simulated.
 
 ## Reports
 

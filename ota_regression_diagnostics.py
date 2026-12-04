@@ -22,6 +22,7 @@ _INTERESTING_SERIAL = re.compile(
     r"(OTA|UPDATE|ENABLE|BOOT|panic|WDT|brownout|rollback|partition|MD5|ERROR|WARN|reboot|WiFi|BLE)",
     re.IGNORECASE,
 )
+_SERIAL_NOISE = re.compile(r"Update progress:", re.IGNORECASE)
 
 
 def read_usb_boot_summary(port: str, chip: str) -> str:
@@ -41,6 +42,42 @@ def read_usb_boot_summary(port: str, chip: str) -> str:
         return f"boot={label} seq={seq}"
     except Exception as exc:
         return f"usb_unavailable ({exc})"
+
+
+def usb_jtag_reset_to_app(port: str) -> None:
+    """Reboot an ESP32-S3 USB-Serial/JTAG chip once, into the app.
+
+    A DTR edge does not reset this board. esptool connect/run repeats its
+    bootloader entry and each partial app start consumes an OTA boot attempt.
+    One USB-JTAG bootloader entry does not start the app. The following
+    hard reset is the single app boot.
+    """
+    if serial is None:
+        raise RuntimeError("pyserial not installed")
+    from esptool.reset import HardReset, USBJTAGSerialReset
+
+    ser = serial.Serial()
+    ser.port = port
+    ser.baudrate = 115200
+    ser.timeout = 0.3
+    ser.dtr = False
+    ser.rts = False
+    ser.open()
+    try:
+        try:
+            # .reset(), not __call__: the wrapper retries and would boot more than once.
+            USBJTAGSerialReset(ser).reset()
+        except OSError:
+            time.sleep(0.5)
+        if not ser.is_open:
+            ser.open()
+        HardReset(ser, uses_usb=True).reset()
+        time.sleep(0.2)
+    finally:
+        try:
+            ser.close()
+        except Exception:
+            pass
 
 
 async def read_ble_advertising_status(address: str, timeout_s: float = 2.0) -> str:
@@ -199,12 +236,22 @@ class SerialLineMonitor:
         if not line:
             return
         self._recent.append(line)
-        if self._log and _INTERESTING_SERIAL.search(line):
+        if self._log and _INTERESTING_SERIAL.search(line) and not _SERIAL_NOISE.search(line):
             self._log(f"[serial] {line}")
 
     def _run(self) -> None:
         try:
-            self._ser = serial.Serial(self.port, self.baud, timeout=0.3)
+            # One DTR rising edge. esptool connect resets this USB-CDC board more than once,
+            # and each partial boot consumes an OTA boot attempt.
+            self._ser = serial.Serial()
+            self._ser.port = self.port
+            self._ser.baudrate = self.baud
+            self._ser.timeout = 0.3
+            self._ser.dtr = False
+            self._ser.rts = False
+            self._ser.open()
+            self._ser.rts = False
+            self._ser.dtr = True
         except Exception as exc:
             if self._log:
                 self._log(f"[serial] Could not open {self.port}: {exc}")

@@ -31,6 +31,9 @@ REGRESSION_BUILD_DIR = OUT_DIR / "build" / "esp32.esp32.esp32s3"
 BUILD_OUTPUT = REGRESSION_BUILD_DIR / "toilet_kat_change.ino.bin"
 
 OTA_STEP_VARIANTS = ["regA", "regB", "regB", "regA", "regB"]
+REQUIRED_ARDUINO_CORE = "3.3.3"
+TOOLCHAIN_PATH = SCRIPTS_DIR / "firmware-toolchain.json"
+BUILD_METADATA = REGRESSION_BUILD_DIR / "build-metadata.json"
 
 
 def parse_base_version(ino_text: str) -> str:
@@ -68,6 +71,29 @@ def md5_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def require_arduino_core_pin() -> None:
+    toolchain = json.loads(TOOLCHAIN_PATH.read_text(encoding="utf-8"))
+    pinned = str(toolchain.get("arduinoEsp32Core", ""))
+    if pinned != REQUIRED_ARDUINO_CORE:
+        raise RuntimeError(
+            f"firmware-toolchain.json pins Arduino ESP32 core {pinned or 'unknown'}; "
+            f"OTA regression requires {REQUIRED_ARDUINO_CORE}"
+        )
+    print(f"Arduino ESP32 core pin: {pinned}")
+
+
+def assert_build_used_required_core() -> None:
+    if not BUILD_METADATA.exists():
+        raise RuntimeError(f"Build metadata missing: {BUILD_METADATA}")
+    metadata = json.loads(BUILD_METADATA.read_text(encoding="utf-8"))
+    core = str(metadata.get("arduinoEsp32Core", ""))
+    if core != REQUIRED_ARDUINO_CORE:
+        raise RuntimeError(
+            f"Build used Arduino ESP32 core {core or 'unknown'}; expected {REQUIRED_ARDUINO_CORE}"
+        )
+    print(f"Verified build core esp32:esp32@{core}")
+
+
 def run_build() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -86,6 +112,7 @@ def run_build() -> None:
         raise RuntimeError(f"build-firmware.ps1 failed with exit code {result.returncode}")
     if not BUILD_OUTPUT.exists():
         raise RuntimeError(f"Build output missing: {BUILD_OUTPUT}")
+    assert_build_used_required_core()
 
 
 def extract_merged_factory(merged: Path, label: str) -> dict[str, str | None]:
@@ -225,6 +252,7 @@ def emit_manifest(
     manifest = {
         "auto_build": True,
         "base_version": base_version,
+        "arduino_esp32_core": REQUIRED_ARDUINO_CORE,
         "build_date": build_date,
         "sarah_merged": str(SARAH_MERGED),
         "factory_merged": factory_merged,
@@ -302,6 +330,7 @@ def main() -> int:
     reg_a_version = f"{base_version}-regA"
     reg_b_version = f"{base_version}-regB"
 
+    require_arduino_core_pin()
     print(f"Base version: {base_version}")
     print(f"Compile build date: {compile_build_date}")
     print(f"OTA variants: {reg_a_version}, {reg_b_version}")

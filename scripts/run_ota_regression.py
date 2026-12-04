@@ -43,6 +43,7 @@ from ota_regression_diagnostics import (  # noqa: E402
     SerialLineMonitor,
     read_ble_advertising_status,
     read_usb_boot_summary,
+    usb_jtag_reset_to_app,
 )
 from ota_update import OTAUpdater  # noqa: E402
 from read_partitions import (  # noqa: E402
@@ -107,7 +108,7 @@ FAST_STEP_TRANSPORT = {
     "flash_factory": "serial",
     "ota1": "ble",
     "ota2": "ble",
-    "rollback_previous": "serial_sim",
+    "rollback_previous": "ble",
     "rollback_previous_repeat": "ble",
     "ota3": "serial_sim",
     "ota4": "serial_sim",
@@ -545,24 +546,6 @@ def run_flash_sarah_factory(port: str, merged_bin: str | None = None) -> None:
         raise RuntimeError(f"flash-sarah-factory.ps1 failed with exit code {result.returncode}")
 
 
-def esptool_reset(port: str, chip: str) -> None:
-    cmd = [
-        sys.executable,
-        "-m",
-        "esptool",
-        "--chip",
-        chip,
-        "--port",
-        port,
-        "run",
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"esptool run failed (exit {result.returncode}): {result.stderr or result.stdout}"
-        )
-
-
 class OtaRegressionRunner:
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -816,6 +799,7 @@ class OtaRegressionRunner:
     async def wait_for_pending_clear(self, expected_sw: Optional[str] = None) -> dict[str, Any]:
         deadline = time.monotonic() + self.pending_clear_timeout_s
         last_snapshot: dict[str, Any] = {}
+        rebooted_for_attempts: set[int] = set()
         self.heartbeat.set_phase(
             "pending_clear",
             extra=f"timeout={self.pending_clear_timeout_s:.0f}s",
@@ -848,22 +832,30 @@ class OtaRegressionRunner:
                 continue
             pending = diag["pending"]
             streak = int(diag.get("streak", "0") or 0)
-            usb = self._read_usb_boot()
+            attempts = int(diag.get("attempts", "0") or 0)
+            # Do not read otadata here. esptool connect resets the USB-CDC chip and
+            # each partial boot increments boot_attempts while verification is pending.
             self.log(
-                f"[pending poll #{poll}] pending={pending} streak={streak} usb={usb} "
+                f"[pending poll #{poll}] pending={pending} streak={streak} attempts={attempts} "
                 f"ota_diag={snapshot.get('ota_diag_raw', '-')}"
             )
             if pending == "0":
                 return snapshot
             if pending == "1" and streak < OTA_GOOD_BOOT_STREAK_REQUIRED:
+                if attempts in rebooted_for_attempts:
+                    await self.heartbeat.sleep(5.0, phase="pending_clear")
+                    continue
+                rebooted_for_attempts.add(attempts)
                 self.log(
-                    f"OTA pending verify active (pending={pending}, streak={streak}); "
-                    "triggering extra reboot via esptool..."
+                    f"OTA pending verify active (pending={pending}, streak={streak}, "
+                    f"attempts={attempts}); one USB-JTAG reset for the next good boot"
                 )
                 if not self.dry_run:
-                    with self._usb_port("esptool reset for pending clear"):
-                        esptool_reset(self.port, self.chip)
-                    await self.heartbeat.sleep(8.0, phase="pending_clear_reboot")
+                    self._serial_stop()
+                    await asyncio.sleep(0.5)
+                    await asyncio.to_thread(usb_jtag_reset_to_app, self.port)
+                    self._serial_start()
+                await self.heartbeat.sleep(20.0, phase="pending_clear_reboot")
             else:
                 await self.heartbeat.sleep(5.0, phase="pending_clear")
         raise TimeoutError(
@@ -1190,7 +1182,10 @@ class OtaRegressionRunner:
         elif self.auto_build:
             self.log("Mode: AUTO-BUILD (SARAH factory + regA/regB from current source)")
         if self.fast_mode:
-            self.log("Mode: FAST (OTA1/OTA2 BLE; second rollback BLE; other hops serial-simulated)")
+            self.log(
+                "Mode: FAST (BLE through rollback_previous_repeat; "
+                "OTA3/OTA4/factory reset/OTA5 serial-simulated)"
+            )
         else:
             self.log("Mode: FULL (all OTA/rollback steps over BLE)")
         if self.start_from != "flash_factory":
@@ -1343,8 +1338,7 @@ class OtaRegressionRunner:
             self.log("\n--- Step: Rollback Previous ---")
             rollback_transport = self.step_transport_for("rollback_previous")
             if rollback_transport == "ble":
-                if not self.fast_mode:
-                    self.log("Rollback over BLE (DEV mode auto-grants trust when enabled).")
+                self.log("Rollback over BLE (DEV mode auto-grants trust when enabled).")
                 await self.perform_rollback_previous()
             else:
                 self.perform_serial_rollback_previous("ota_0")
@@ -1598,7 +1592,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fast",
         action="store_true",
-        help="Fast mode: OTA1/OTA2 and the rejected second rollback over BLE; other hops serial-simulated",
+        help="Fast mode: BLE through rollback_previous_repeat; later hops serial-simulated",
     )
     parser.add_argument(
         "--skip-preflight",
