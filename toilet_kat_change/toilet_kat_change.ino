@@ -84,7 +84,9 @@ struct BatteryVoltageSample {
   float voltage;
   float adc;
   float mvCal;
+  float stdevMv;
   int failedMvReads;
+  int heaterLowReads;
   bool valid;
 };
 // Quadratic fit: V_batt from eFuse-calibrated VMON mV (analogReadMilliVolts)
@@ -101,6 +103,16 @@ constexpr int BATT_FULL_LEARN_WINDOW = 6;
 constexpr float LEARN_STDEV_MAX_MV = 1.0f;  // reject jagged windows; compare the mean
 constexpr float LEARN_MIN_DELTA_MV = 0.1f;  // ignore sub-0.1 mV float noise raises
 constexpr float LEARN_ANCHOR_PAD_MV = 1.5f;  // stored above the mean so noise stays under 12.6 V
+// No-battery path: V = 10.0 + (mv - mv10) * k, cap 14.7 V. Shared slope, per-board 10 V mV.
+constexpr float kMv10Seed = 1500.0f;
+constexpr float kNoBattVoltsPerMv = 0.01185f;
+constexpr float kNoBattAnchorV = 10.0f;
+constexpr float kNoBattCapV = 14.7f;
+constexpr float kNoBattBrownoutV = 9.5f;
+constexpr float kLoadedStdevMaxMv = 2.0f;
+constexpr float kLoadedBurstAgreeMv = 1.0f;
+constexpr float MV10_MIN = 800.0f;
+constexpr float MV10_MAX = 2200.0f;
 
 // Custom I2C instance
 TwoWire myI2C = TwoWire(0);
@@ -218,10 +230,11 @@ struct ParamEepromSnapshot {
 #define FLUSH_COUNT_ADDR (FLUSH_COUNT_MAGIC_ADDR + sizeof(uint16_t))
 #define FLUSH_COUNT_MAGIC 0xF1C5
 #define BATT_FULL_LEARN_MAGIC 0xBF01
-#define BATT_FULL_LEARN_SCHEMA 1
+#define BATT_FULL_LEARN_SCHEMA 2  // schema 2 adds mv10 after vFullMv
 #define BATT_FULL_LEARN_MAGIC_ADDR (FLUSH_COUNT_ADDR + sizeof(uint32_t))
 #define BATT_FULL_LEARN_SCHEMA_ADDR (BATT_FULL_LEARN_MAGIC_ADDR + sizeof(uint16_t))
 #define BATT_FULL_LEARN_VFULL_ADDR (BATT_FULL_LEARN_SCHEMA_ADDR + sizeof(uint16_t))
+#define BATT_FULL_LEARN_MV10_ADDR (BATT_FULL_LEARN_VFULL_ADDR + sizeof(float))
 
 // Hardware matrix persistence (SPIFFS; NVS kept only for one-time migrate)
 #define HW_MATRIX_MAGIC 0x484D4154UL  // "HMAT"
@@ -327,14 +340,14 @@ struct HWCFGConfigStore {
 #  if __has_include("software_version_build.h")
 #    include "software_version_build.h"
 #  else
-const char* SOFTWARE_VERSION_NUMBER = "4.3.5";
-const char* FACTORY_SOFTWARE_DATE = "2026-12-03";
-const char* SOFTWARE_BUILD_DATE = "2026-12-04";  // YYYY-MM-DD — update with each build
+const char* SOFTWARE_VERSION_NUMBER = "4.3.6";
+const char* FACTORY_SOFTWARE_DATE = "2026-12-29";
+const char* SOFTWARE_BUILD_DATE = "2026-12-29";  // YYYY-MM-DD — update with each build
 #  endif
 #else
-const char* SOFTWARE_VERSION_NUMBER = "4.3.5";
-const char* FACTORY_SOFTWARE_DATE = "2026-12-03";
-const char* SOFTWARE_BUILD_DATE = "2026-12-04";  // YYYY-MM-DD — update with each build
+const char* SOFTWARE_VERSION_NUMBER = "4.3.6";
+const char* FACTORY_SOFTWARE_DATE = "2026-12-29";
+const char* SOFTWARE_BUILD_DATE = "2026-12-29";  // YYYY-MM-DD — update with each build
 #endif
 
 // Forward declarations
@@ -359,6 +372,10 @@ void loadFlushCountFromEEPROM();
 bool saveFlushCountToEEPROM();
 void loadBattFullLearnFromEEPROM();
 bool saveBattFullLearnToEEPROM();
+bool saveMv10ToEEPROM();
+bool batteryPackPresent();
+void refreshBatteryPresence();
+void handleNoBattBrownoutAfterReboot();
 bool resetBattFullLearnToSeed();
 void incrementFlushCount();
 void initializeHardwareVersion();
@@ -706,7 +723,7 @@ long H = 30; //parameters_list[6] - Time (seconds) thermistor must be above K
 float continueFeeder = 6.0; //parameters_list[7]
 float maxOpeningTime = 16.5f; //parameters_list[8] — open/close mechanism phase timeout (seconds)
 int typicalOpeningTime = 10; //parameters_list[9]
-float MOTOR_CUT_TIME = 0.5; //parameters_list[10]
+float MOTOR_CUT_TIME = 0.0; //parameters_list[10]
 float CUT_MODE_HEAT_TIME = 15.0; //parameters_list[11] - Additional time (seconds) above K in cut mode
 float postCoolingFanDuration = 5.0; //parameters_list[12]
 float preFeedFan = 2.0; //parameters_list[13]
@@ -748,6 +765,9 @@ float battMvCalB = kBattMvCalB; //parameters_list[33]
 float battMvCalC = kBattMvCalC; //parameters_list[34]
 float vFullMvSeed = kVFullMvSeed; //parameters_list[35]
 float vFullMv = kVFullMvSeed;  // learned full VMON_CAL mV (EEPROM)
+float mv10 = kMv10Seed;        // no-battery 10.0 V anchor, VMON_CAL mV (EEPROM)
+bool batteryNtcOpen = false;   // true when BATT_TEMP_ERR:OPEN, no pack
+bool noBattLowPowerLatched = false;
 float heaterTargetTemp = 140.0;    // Active heater target (K or CUT_MODE_TEMP)
 
 const int FLUSH_STEP_CANCEL_COOL = 14;
@@ -1110,6 +1130,20 @@ RTC_NOINIT_ATTR static HeaterSessionRtc heaterRtc;
 RTC_NOINIT_ATTR static CrashPendingRtc crashRtc;
 RTC_NOINIT_ATTR static BrownoutRtc brownoutRtc;
 RTC_NOINIT_ATTR static SleptErrorRtc sleptErrorRtc;
+
+const uint32_t NOBATT_VOLT_RTC_MAGIC = 0x4E425631UL;  // NBV1
+struct NoBattVoltRtc {
+  uint32_t magic;
+  float mv;
+  float estV;
+  float stdevMv;
+  uint8_t loaded;
+  uint8_t stable;
+  uint8_t duty;
+  uint8_t idleWindowStable;
+  char stage[12];
+};
+RTC_NOINIT_ATTR static NoBattVoltRtc noBattVoltRtc;
 static const char* g_bootPhase = "start";
 static unsigned long g_bootTimingLastMs = 0;
 static size_t g_coredumpSize = 0;
@@ -1606,6 +1640,8 @@ class command_characteristic_callbacks: public BLECharacteristicCallbacks {
       String message = "ERRORS:NONE";
       if (ERROR_CODE != 0) {
         message = String("ERRORS:") + String(ERROR_CODE) + ":" + activeErrorCodeName(ERROR_CODE);
+      } else if (noBattLowPowerLatched) {
+        message = "ERRORS:2:low_battery";
       }
       writeResponseToChannel(message);
       Serial.printf("Processed GET_ERRORS, returned %s\n", message.c_str());
@@ -1635,15 +1671,17 @@ class command_characteristic_callbacks: public BLECharacteristicCallbacks {
       // Support / diagnostics: ADC, VMON_CAL, corrected volts, learned full anchor.
       BatteryVoltageSample sample;
       sampleBatteryVoltage(&sample);
-      char debugLine[224];
+      char debugLine[280];
       snprintf(debugLine, sizeof(debugLine),
-               "BATTERY_DEBUG:ADC=%.1f,VMON_CAL=%.1fmV,Battery=%.2fV,valid=%d,failedMv=%d,charging=%d,vFullMv=%.1f,seed=%.1f",
+               "BATTERY_DEBUG:ADC=%.1f,VMON_CAL=%.1fmV,Battery=%.2fV,valid=%d,failedMv=%d,charging=%d,vFullMv=%.1f,seed=%.1f,path=%s,mv10=%.1f",
                sample.adc, sample.mvCal,
                sample.valid ? sample.voltage : 0.0f,
                sample.valid ? 1 : 0,
                sample.failedMvReads,
                isCharging ? 1 : 0,
-               vFullMv, vFullMvSeed);
+               vFullMv, vFullMvSeed,
+               batteryNtcOpen ? "nobatt" : "batt",
+               mv10);
       writeResponseToChannel(String(debugLine));
       Serial.printf("Processed GET_BATTERY_DEBUG, returned %s\n", debugLine);
       sendSerialToBLE("Processed GET_BATTERY_DEBUG");
@@ -3535,6 +3573,10 @@ bool saveFlushCountToEEPROM() {
   return verified;
 }
 
+static bool mv10LooksValid(float value) {
+  return (value == value) && value >= MV10_MIN && value <= MV10_MAX;
+}
+
 void loadBattFullLearnFromEEPROM() {
   EEPROM.begin(EEPROM_SIZE);
   uint16_t magic = 0;
@@ -3544,9 +3586,13 @@ void loadBattFullLearnFromEEPROM() {
 
   bool validMagic = (magic == BATT_FULL_LEARN_MAGIC);
   float loadedVFull = vFullMvSeed;
+  float loadedMv10 = kMv10Seed;
 
   if (validMagic) {
     EEPROM.get(BATT_FULL_LEARN_VFULL_ADDR, loadedVFull);
+    if (schema >= 2) {
+      EEPROM.get(BATT_FULL_LEARN_MV10_ADDR, loadedMv10);
+    }
   }
   EEPROM.end();
 
@@ -3558,18 +3604,20 @@ void loadBattFullLearnFromEEPROM() {
     if (vFullMv < VFULL_MV_MIN) {
       vFullMv = VFULL_MV_MIN;
     }
+    mv10 = kMv10Seed;
     saveBattFullLearnToEEPROM();
-    Serial.printf("Batt full learn init: vFullMv=%.1f\n", vFullMv);
+    Serial.printf("Batt full learn init: vFullMv=%.1f mv10=%.1f\n", vFullMv, mv10);
     return;
   }
 
   vFullMv = loadedVFull;
+  mv10 = mv10LooksValid(loadedMv10) ? loadedMv10 : kMv10Seed;
   if (schema != BATT_FULL_LEARN_SCHEMA) {
-    // Schema bump after flash/OTA: keep vFullMv, rewrite current schema
+    // Schema bump after flash/OTA: keep vFullMv, seed mv10 if missing, rewrite schema
     saveBattFullLearnToEEPROM();
-    Serial.printf("Batt full learn schema bump: vFullMv=%.1f\n", vFullMv);
+    Serial.printf("Batt full learn schema bump: vFullMv=%.1f mv10=%.1f\n", vFullMv, mv10);
   } else {
-    Serial.printf("Batt full learn loaded: vFullMv=%.1f\n", vFullMv);
+    Serial.printf("Batt full learn loaded: vFullMv=%.1f mv10=%.1f\n", vFullMv, mv10);
   }
 }
 
@@ -3578,23 +3626,31 @@ bool saveBattFullLearnToEEPROM() {
   EEPROM.put(BATT_FULL_LEARN_MAGIC_ADDR, (uint16_t)BATT_FULL_LEARN_MAGIC);
   EEPROM.put(BATT_FULL_LEARN_SCHEMA_ADDR, (uint16_t)BATT_FULL_LEARN_SCHEMA);
   EEPROM.put(BATT_FULL_LEARN_VFULL_ADDR, vFullMv);
+  EEPROM.put(BATT_FULL_LEARN_MV10_ADDR, mv10);
   bool commitOk = EEPROM.commit();
 
   uint16_t verifyMagic = 0;
   uint16_t verifySchema = 0;
   float verifyVFull = 0.0f;
+  float verifyMv10 = 0.0f;
   EEPROM.get(BATT_FULL_LEARN_MAGIC_ADDR, verifyMagic);
   EEPROM.get(BATT_FULL_LEARN_SCHEMA_ADDR, verifySchema);
   EEPROM.get(BATT_FULL_LEARN_VFULL_ADDR, verifyVFull);
+  EEPROM.get(BATT_FULL_LEARN_MV10_ADDR, verifyMv10);
   EEPROM.end();
 
   bool verified = commitOk && (verifyMagic == BATT_FULL_LEARN_MAGIC) &&
                   (verifySchema == BATT_FULL_LEARN_SCHEMA) &&
-                  (verifyVFull == vFullMv);
+                  (verifyVFull == vFullMv) &&
+                  (verifyMv10 == mv10);
   if (!verified) {
     Serial.println("ERROR: Failed to persist batt full learn state");
   }
   return verified;
+}
+
+bool saveMv10ToEEPROM() {
+  return saveBattFullLearnToEEPROM();
 }
 
 void incrementFlushCount() {
@@ -7214,7 +7270,8 @@ void runHeaterSafetyBootSequence() {
   logCoredumpStatus();
   checkHeaterBootSafety();
   initTaskWatchdog();
-  if (ERROR_CODE == 0) {
+  bool brownoutReportOnly = batteryNtcOpen && noBattLowPowerLatched && ERROR_CODE == 2;
+  if (ERROR_CODE == 0 || brownoutReportOnly) {
     lastBootHeaterTestSkipped = false;
     lastBootHeaterSkipReason = nullptr;
     const char* skipReason = nullptr;
@@ -7500,6 +7557,9 @@ void setup() {
     Serial.printf("Largest free block: %d bytes\n", ESP.getMaxAllocHeap());
 
     enableMechanismAndFeedDrivers();
+    refreshBatteryPresence();
+    handleNoBattBrownoutAfterReboot();
+    assessBatteryUsable("wake", true, nullptr);
     if (motorHomingDeferred) {
       applyLoadedMotorHomingDeferred();
     }
@@ -7538,6 +7598,8 @@ void setup() {
 
   configureMotorAndSensorPins();
   logBootCheckpoint("pins_ok");
+  refreshBatteryPresence();
+  handleNoBattBrownoutAfterReboot();
   runHeaterSafetyBootSequence();
   logOtaBootAttemptToSpiffs();
 
@@ -8244,6 +8306,9 @@ void loop() {
 }
 
 bool isBlockingFlushError(int code) {
+  if (code == 2 && batteryNtcOpen && noBattLowPowerLatched) {
+    return false;
+  }
   return code != 0 && code != 6;
 }
 
@@ -9529,12 +9594,21 @@ static int cmpUint32(const void* a, const void* b) {
   return (va > vb) - (va < vb);
 }
 
-static bool readBatteryAdcAveraged(int pin, float* outAdc, float* outMvCal, int* outFailedMv) {
+static bool readBatteryAdcAveraged(int pin, float* outAdc, float* outMvCal, int* outFailedMv,
+                                 float* outStdevMv = nullptr, int* outHeaterLow = nullptr,
+                                 bool expectHeater = false) {
   uint32_t adcSamples[ADC_AVG_SAMPLES];
   uint32_t mvSamples[ADC_AVG_SAMPLES];
   int failedMv = 0;
+  int heaterLow = 0;
 
   for (int i = 0; i < ADC_AVG_SAMPLES; i++) {
+    if (expectHeater) {
+      serviceHeaterPwm();
+      if (digitalRead(boardPins->heater) != HIGH) {
+        heaterLow++;
+      }
+    }
     adcSamples[i] = (uint32_t)analogRead(pin);
     // Arduino-ESP32 returns 0 when calibrated oneshot fails.
     uint32_t mv = (uint32_t)analogReadMilliVolts(pin);
@@ -9547,6 +9621,9 @@ static bool readBatteryAdcAveraged(int pin, float* outAdc, float* outMvCal, int*
   if (outFailedMv) {
     *outFailedMv = failedMv;
   }
+  if (outHeaterLow) {
+    *outHeaterLow = heaterLow;
+  }
 
   // Too many exact ADC mV failures: do not produce a trusted average.
   if (failedMv > ADC_AVG_TRIM) {
@@ -9555,6 +9632,9 @@ static bool readBatteryAdcAveraged(int pin, float* outAdc, float* outMvCal, int*
     }
     if (outMvCal) {
       *outMvCal = 0.0f;
+    }
+    if (outStdevMv) {
+      *outStdevMv = NAN;
     }
     return false;
   }
@@ -9573,11 +9653,20 @@ static bool readBatteryAdcAveraged(int pin, float* outAdc, float* outMvCal, int*
     mvSum += mvSamples[i];
   }
 
+  float meanMv = (float)mvSum / (float)count;
   if (outAdc) {
     *outAdc = (float)adcSum / (float)count;
   }
   if (outMvCal) {
-    *outMvCal = (float)mvSum / (float)count;
+    *outMvCal = meanMv;
+  }
+  if (outStdevMv) {
+    float varSum = 0.0f;
+    for (int i = start; i < end; i++) {
+      float d = (float)mvSamples[i] - meanMv;
+      varSum += d * d;
+    }
+    *outStdevMv = sqrtf(varSum / (float)count);
   }
   return true;
 }
@@ -9593,7 +9682,28 @@ static void logBatteryAdcFailRateLimited(int failedMvReads) {
                 batteryVoltagePin, failedMvReads, ADC_AVG_SAMPLES);
 }
 
+void refreshBatteryPresence() {
+  BatteryTempSample sample;
+  sampleBatteryTemperature(&sample);
+  batteryNtcOpen = (sample.error && strcmp(sample.error, "OPEN") == 0);
+}
+
+bool batteryPackPresent() {
+  return !batteryNtcOpen;
+}
+
+static float noBattVoltageFromMv(float mvCal) {
+  float v = kNoBattAnchorV + (mvCal - mv10) * kNoBattVoltsPerMv;
+  if (v > kNoBattCapV) {
+    v = kNoBattCapV;
+  }
+  return v;
+}
+
 static float batteryVoltageFromMvCal(float mvCal) {
+  if (batteryNtcOpen) {
+    return noBattVoltageFromMv(mvCal);
+  }
   const float vRaw = (battMvCalA * mvCal * mvCal) + (battMvCalB * mvCal) + battMvCalC;
   const float vAtFull =
       (battMvCalA * vFullMv * vFullMv) + (battMvCalB * vFullMv) + battMvCalC;
@@ -9604,6 +9714,64 @@ static float batteryVoltageFromMvCal(float mvCal) {
   return vRaw + (12.6f - vAtFull);
 }
 
+static const char* noBattStageFromTag(const char* tag) {
+  if (!tag) {
+    return "boot";
+  }
+  if (strstr(tag, "wake")) {
+    return "wake";
+  }
+  if (strstr(tag, "home")) {
+    return "pre-home";
+  }
+  if (strstr(tag, "flush")) {
+    return "flush";
+  }
+  if (strstr(tag, "motor")) {
+    return "motor";
+  }
+  if (strstr(tag, "boot") || strstr(tag, "heater_test")) {
+    return "boot";
+  }
+  return "boot";
+}
+
+static void saveNoBattVoltRtc(float mv, float estV, bool loaded, bool stable, int duty,
+                             float stdevMv, const char* stage) {
+  noBattVoltRtc.magic = NOBATT_VOLT_RTC_MAGIC;
+  noBattVoltRtc.mv = mv;
+  noBattVoltRtc.estV = estV;
+  noBattVoltRtc.stdevMv = stdevMv;
+  noBattVoltRtc.loaded = loaded ? 1 : 0;
+  noBattVoltRtc.stable = stable ? 1 : 0;
+  noBattVoltRtc.duty = (uint8_t)duty;
+  noBattVoltRtc.idleWindowStable = (!loaded && stable) ? 1 : noBattVoltRtc.idleWindowStable;
+  snprintf(noBattVoltRtc.stage, sizeof(noBattVoltRtc.stage), "%s", stage ? stage : "boot");
+}
+
+static bool setMv10IfChanged(float next, const char* reason) {
+  if (!mv10LooksValid(next)) {
+    return false;
+  }
+  if (fabsf(next - mv10) <= LEARN_MIN_DELTA_MV) {
+    return false;
+  }
+  float old = mv10;
+  mv10 = next;
+  if (!saveMv10ToEEPROM()) {
+    mv10 = old;
+    return false;
+  }
+  char msg[128];
+  snprintf(msg, sizeof(msg), "mv10 %.1f->%.1f reason=%s", old, mv10, reason ? reason : "update");
+  Serial.println(msg);
+  SerialBLE_println(msg);
+  if (errorLogInitialized) {
+    logError("mv10", 0, msg, false);
+  }
+  return true;
+}
+
 bool sampleBatteryVoltage(BatteryVoltageSample* out) {
   if (!out) {
     return false;
@@ -9611,24 +9779,97 @@ bool sampleBatteryVoltage(BatteryVoltageSample* out) {
   out->voltage = NAN;
   out->adc = 0.0f;
   out->mvCal = 0.0f;
+  out->stdevMv = NAN;
   out->failedMvReads = 0;
+  out->heaterLowReads = 0;
   out->valid = false;
+
+  refreshBatteryPresence();
 
   float adc = 0.0f;
   float mvCal = 0.0f;
+  float stdevMv = NAN;
   int failedMv = 0;
-  if (!readBatteryAdcAveraged(batteryVoltagePin, &adc, &mvCal, &failedMv)) {
+  int heaterLow = 0;
+  bool loaded = (heaterPwmDuty > 0);
+  if (!readBatteryAdcAveraged(batteryVoltagePin, &adc, &mvCal, &failedMv, &stdevMv, &heaterLow, loaded)) {
     out->failedMvReads = failedMv;
+    out->heaterLowReads = heaterLow;
     logBatteryAdcFailRateLimited(failedMv);
     return false;
   }
 
   out->adc = adc;
   out->mvCal = mvCal;
+  out->stdevMv = stdevMv;
   out->failedMvReads = failedMv;
+  out->heaterLowReads = heaterLow;
   out->voltage = batteryVoltageFromMvCal(mvCal);
   out->valid = true;
+
+  if (batteryNtcOpen) {
+    bool stable = loaded
+                      ? (heaterLow == 0 && failedMv <= ADC_AVG_TRIM && stdevMv == stdevMv &&
+                         stdevMv <= kLoadedStdevMaxMv)
+                      : (stdevMv == stdevMv && stdevMv <= LEARN_STDEV_MAX_MV);
+    const char* stage = noBattVoltRtc.stage[0] ? noBattVoltRtc.stage : "boot";
+    saveNoBattVoltRtc(mvCal, out->voltage, loaded, stable, loaded ? heaterPwmDuty : 0, stdevMv, stage);
+  }
   return true;
+}
+
+void handleNoBattBrownoutAfterReboot() {
+  if (esp_reset_reason() != ESP_RST_BROWNOUT) {
+    if (esp_reset_reason() == ESP_RST_POWERON) {
+      noBattLowPowerLatched = false;
+    }
+    return;
+  }
+  refreshBatteryPresence();
+  if (!batteryNtcOpen) {
+    return;
+  }
+
+  float mv = NAN;
+  float estV = NAN;
+  bool loaded = false;
+  bool stable = false;
+  int duty = 0;
+  const char* stage = "boot";
+  if (noBattVoltRtc.magic == NOBATT_VOLT_RTC_MAGIC) {
+    mv = noBattVoltRtc.mv;
+    estV = noBattVoltRtc.estV;
+    loaded = noBattVoltRtc.loaded != 0;
+    stable = noBattVoltRtc.stable != 0;
+    duty = noBattVoltRtc.duty;
+    stage = noBattVoltRtc.stage[0] ? noBattVoltRtc.stage : "boot";
+    if (!loaded) {
+      stable = noBattVoltRtc.idleWindowStable != 0;
+    }
+  }
+
+  char msg[160];
+  snprintf(msg, sizeof(msg),
+           "brownout_low_power estV=%.2f mv=%.1f load=%s stage=%s duty=%d",
+           estV == estV ? estV : 0.0f,
+           mv == mv ? mv : 0.0f,
+           loaded ? "loaded" : "idle",
+           stage,
+           duty);
+  Serial.println(msg);
+  SerialBLE_println(msg);
+  logError("power", 2, msg, true);
+
+  noBattLowPowerLatched = true;
+  ERROR_CODE = 2;
+  LEDErrorCode(2);
+
+  if (mv == mv && stable) {
+    float next = mv + (kNoBattAnchorV - kNoBattBrownoutV) / kNoBattVoltsPerMv;
+    setMv10IfChanged(next, loaded ? "brownout_loaded" : "brownout_idle");
+  } else {
+    Serial.println("mv10 unchanged: brownout sample was not stable");
+  }
 }
 
 float sampleBatteryVoltage(float* outAdc, float* outMvCal) {
@@ -10120,6 +10361,50 @@ static void pushBattFullLearnSample(float mv) {
   }
 }
 
+static bool idleLearnWindowStats(float* outMean, float* outStdev) {
+  if (battFullLearnCount < BATT_FULL_LEARN_WINDOW) {
+    return false;
+  }
+  float sum = 0.0f;
+  for (int i = 0; i < battFullLearnCount; i++) {
+    sum += battFullLearnWindow[i];
+  }
+  float mean = sum / (float)battFullLearnCount;
+  float varSum = 0.0f;
+  for (int i = 0; i < battFullLearnCount; i++) {
+    float d = battFullLearnWindow[i] - mean;
+    varSum += d * d;
+  }
+  float stdev = sqrtf(varSum / (float)battFullLearnCount);
+  if (outMean) {
+    *outMean = mean;
+  }
+  if (outStdev) {
+    *outStdev = stdev;
+  }
+  return stdev <= LEARN_STDEV_MAX_MV;
+}
+
+static void maybeLearnMv10FromIdleWindow() {
+  float mean = 0.0f;
+  float stdev = 0.0f;
+  if (!idleLearnWindowStats(&mean, &stdev)) {
+    if (noBattVoltRtc.magic == NOBATT_VOLT_RTC_MAGIC) {
+      noBattVoltRtc.idleWindowStable = 0;
+    }
+    return;
+  }
+  if (noBattVoltRtc.magic == NOBATT_VOLT_RTC_MAGIC) {
+    noBattVoltRtc.idleWindowStable = 1;
+  }
+  float uncapped = kNoBattAnchorV + (mean - mv10) * kNoBattVoltsPerMv;
+  if (!(uncapped > kNoBattCapV)) {
+    return;
+  }
+  float next = (mean + LEARN_ANCHOR_PAD_MV) - (kNoBattCapV - kNoBattAnchorV) / kNoBattVoltsPerMv;
+  setMv10IfChanged(next, "idle_cap_14v7");
+}
+
 void onIdleBattMvSample(float mvCal, unsigned long now) {
   if (battFullPostBusyMs != 0 && (now - battFullPostBusyMs) < FULL_POST_LOAD_SETTLE_MS) {
     return;
@@ -10127,30 +10412,15 @@ void onIdleBattMvSample(float mvCal, unsigned long now) {
 
   pushBattFullLearnSample(mvCal);
 
-  // Only raise the full anchor while actively charging (avoids mid-SOC race on new units).
-  if (!isCharging) {
+  if (batteryNtcOpen) {
+    maybeLearnMv10FromIdleWindow();
     return;
   }
 
   // Require a full window before raising (dilutes single-sample spikes).
-  if (battFullLearnCount < BATT_FULL_LEARN_WINDOW) {
-    return;
-  }
-
-  float sum = 0.0f;
-  for (int i = 0; i < battFullLearnCount; i++) {
-    sum += battFullLearnWindow[i];
-  }
-  float mean = sum / (float)battFullLearnCount;
-
-  float varSum = 0.0f;
-  for (int i = 0; i < battFullLearnCount; i++) {
-    float d = battFullLearnWindow[i] - mean;
-    varSum += d * d;
-  }
-  float stdev = sqrtf(varSum / (float)battFullLearnCount);
-  // Stability: absolute stdev ceiling (mean is the candidate — not max).
-  if (!(stdev <= LEARN_STDEV_MAX_MV)) {
+  float mean = 0.0f;
+  float stdev = 0.0f;
+  if (!idleLearnWindowStats(&mean, &stdev)) {
     return;
   }
 
@@ -10222,13 +10492,20 @@ static void storeBatteryAssessment(float vIdle, float vLoadWorst, float sagWorst
     }
   }
   batteryAssessment.assessPassed = assessPassed;
-  batteryAssessment.flushAllowed = assessPassed && (batteryAssessment.usablePercent > batteryThreshold);
+  if (batteryNtcOpen) {
+    batteryAssessment.flushAllowed = assessPassed;
+  } else {
+    batteryAssessment.flushAllowed = assessPassed && (batteryAssessment.usablePercent > batteryThreshold);
+  }
   batteryAssessment.lastAssessMs = millis();
   batteryAssessment.valid = true;
 }
 
 static void clearLowBatteryErrorIfRecovered(bool assessPassed) {
   if (!assessPassed || ERROR_CODE != 2) {
+    return;
+  }
+  if (batteryNtcOpen && noBattLowPowerLatched) {
     return;
   }
   ERROR_CODE = 0;
@@ -10246,6 +10523,9 @@ static void resetRuntimeSagStrikes() {
 static bool checkRuntimeSagDebounced(float v, const char* reason) {
   // Invalid ADC (NaN) is not a voltage sag — skip until a trusted sample returns.
   if (v != v) {
+    return false;
+  }
+  if (batteryNtcOpen) {
     return false;
   }
   if (v >= minLoadedBatteryV) {
@@ -10395,7 +10675,7 @@ bool measureBatteryUnderLoad(float* vIdle, float* vLoad, int testDuty, uint16_t 
   snprintf(msg, sizeof(msg), "loaded_v=%.2f sag=%.2f", loaded, sag);
   logPowerTestEvent(tag, msg, true);
 
-  if (loaded < minLoadedBatteryV) {
+  if (!batteryNtcOpen && loaded < minLoadedBatteryV) {
     snprintf(msg, sizeof(msg), "FAIL vLoad=%.2f < min=%.2f", loaded, minLoadedBatteryV);
     logPowerTestEvent(tag, msg, true);
     return false;
@@ -10410,6 +10690,9 @@ int getHeaterPwmCapForVoltage(float batteryV) {
   if (batteryV != batteryV) {
     return heaterPwmReduced;
   }
+  if (batteryNtcOpen) {
+    return HEATER_PWM_MAX;
+  }
   int pwm = HEATER_PWM_MAX;
   if (batteryV < heaterCapVFull) {
     return heaterPwmReduced;
@@ -10419,6 +10702,8 @@ int getHeaterPwmCapForVoltage(float batteryV) {
 
 bool assessBatteryUsable(const char* tag, bool forceRefresh, bool* outFlushAllowed) {
   const char* assessTag = (tag && tag[0]) ? tag : "battery_assess";
+  refreshBatteryPresence();
+  snprintf(noBattVoltRtc.stage, sizeof(noBattVoltRtc.stage), "%s", noBattStageFromTag(assessTag));
 
   auto assessStartPersist = [](const char* assessTagName) -> bool {
     if (!assessTagName) {
@@ -10453,6 +10738,11 @@ bool assessBatteryUsable(const char* tag, bool forceRefresh, bool* outFlushAllow
     return batteryAssessment.assessPassed;
   }
 
+  // Every return after this point drives the heater pin low, including a failed loaded read.
+  struct HeaterAssessOffGuard {
+    ~HeaterAssessOffGuard() { applyHeaterPwmDuty(0); }
+  } heaterOffOnExit;
+
   batteryAdcReadFailed = false;
   char msg[128];
   float vIdle = 0.0f;
@@ -10468,7 +10758,7 @@ bool assessBatteryUsable(const char* tag, bool forceRefresh, bool* outFlushAllow
     return false;
   }
   float minIdle = minIdleBatteryV();
-  if (vIdle < minIdle) {
+  if (!batteryNtcOpen && vIdle < minIdle) {
     snprintf(msg, sizeof(msg), "idle_fail v=%.2f min_idle=%.2f", vIdle, minIdle);
     logPowerTestEvent(assessTag, msg, true);
     batteryAssessment.inProgress = false;
@@ -10546,6 +10836,24 @@ bool assessBatteryUsable(const char* tag, bool forceRefresh, bool* outFlushAllow
       }
       return false;
     }
+    if (batteryNtcOpen && noBattVoltRtc.magic == NOBATT_VOLT_RTC_MAGIC &&
+        noBattVoltRtc.stable == 0 && heaterPwmDuty > 0) {
+      float meanA = noBattVoltRtc.mv;
+      wdtSafeDelay(40);
+      float vLoadB = 0.0f;
+      if (readBatteryVoltageWithRetry(&vLoadB, "loaded_b") &&
+          noBattVoltRtc.stable != 0 &&
+          fabsf(noBattVoltRtc.mv - meanA) <= kLoadedBurstAgreeMv) {
+        vLoad = vLoadB;
+      }
+    }
+    if (batteryNtcOpen) {
+      saveNoBattVoltRtc(noBattVoltRtc.mv, vLoad, true, noBattVoltRtc.stable != 0, duty,
+                        noBattVoltRtc.stdevMv, noBattStageFromTag(assessTag));
+      snprintf(msg, sizeof(msg), "nobatt_load duty=%d v=%.2f mv=%.1f stdev=%.2f stable=%u",
+               duty, vLoad, noBattVoltRtc.mv, noBattVoltRtc.stdevMv, noBattVoltRtc.stable);
+      logPowerTestEvent(assessTag, msg, false, false);
+    }
     int heaterAdc = readHeaterCurrentAdc();
     float heaterA = heaterCurrentFromAdc(heaterAdc);
     applyHeaterPwmDuty(0);
@@ -10582,12 +10890,13 @@ bool assessBatteryUsable(const char* tag, bool forceRefresh, bool* outFlushAllow
     wdtSafeDelay(20);
   }
 
-  bool assessPassed = (highestDutyVLoad >= minLoadedBatteryV);
+  bool assessPassed = batteryNtcOpen ? true : (highestDutyVLoad >= minLoadedBatteryV);
   storeBatteryAssessment(vIdle, vLoadWorst, sagWorst, capDuty, assessPassed);
   batteryAssessment.inProgress = false;
   clearLowBatteryErrorIfRecovered(assessPassed);
   if (assessPassed && motorHomingDeferred && !motorHomingActive && !isFlushing &&
       canStartDeferredHomingRetry()) {
+    applyHeaterPwmDuty(0);
     logPowerTestEvent("homing_defer", "assess_pass kick homing", true);
     startMotorHoming(true);
   }
@@ -11887,11 +12196,19 @@ void locateMotorPos() {
 }
 
 void startMotorHoming(bool batteryPreflightPassed) {
+  // A pass already kicked homing. Do not start it again, and do not pulse again.
+  if (motorHomingActive) {
+    return;
+  }
+  refreshBatteryPresence();
   if (!batteryPreflightPassed && !isBatteryOkForHeaterTest()) {
     logPowerTestEvent("homing_defer", "startMotorHoming blocked battery preflight", true);
     if (!motorHomingDeferred) {
       deferMotorHoming("homing_blocked_low_battery");
     }
+    return;
+  }
+  if (motorHomingActive) {
     return;
   }
   Serial.println("Ensuring Closing motor is at a known position...");

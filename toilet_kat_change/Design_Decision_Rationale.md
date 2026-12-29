@@ -510,13 +510,13 @@ Firmware infers charging from idle VMON_CAL mV drift (same 5 s trimmed ADC sampl
 - Raising assert to **5 mV rise** and **1 mV/min slope** requires a real sustained climb (or a large edge-to-edge lift) before LED/charge UI treats the unit as charging.
 - Clear at **≤0 rise and ≤0 slope** (not a mid-band hysteresis) so after a charge session ends, residual positive noise in the long window does not keep `isCharging` latched forever; once the history is truly flat/falling, the flag drops. Assert stays high enough that reconnect noise alone is unlikely to re-arm.
 - Still OR-based on assert: either a clear smoothed step or a sustained LS slope is enough. Both clear checks must pass to drop the flag.
-- `isCharging` drives charging LED UX **and** gates upward full-anchor learn (see below).
+- `isCharging` drives charging LED UX. It does not gate upward full-anchor learn.
 
 ## Battery full-anchor ratchet (`vFullMv`)
 
 Board-to-board VMON readings at the same pack voltage vary, largely because of Zener leakage into the battery voltage divider. A single factory quadratic (`battMvCalA/B/C` on eFuse-calibrated `analogReadMilliVolts`) therefore cannot place “12.6 V full” correctly on every unit.
 
-**Approach**: treat 100% / terminal charge as a **learned** full-scale VMON_CAL mV (`vFullMv`). Start deliberately **low**, then **ratchet upward only** while charging when idle samples look like a stable higher mean.
+**Approach**: treat 100% / terminal charge as a **learned** full-scale VMON_CAL mV (`vFullMv`). Start deliberately **low**, then **ratchet upward only** when idle samples look like a stable higher mean. A pack must be present: NTC OPEN freezes `vFullMv`.
 
 **Measurement domain**:
 
@@ -527,11 +527,11 @@ Board-to-board VMON readings at the same pack voltage vary, largely because of Z
 
 - Keep a 6-sample window of idle means.
 - Compare `mean(window)` to the stored anchor; require a full window (`n == 6`) and `stdev <= LEARN_STDEV_MAX_MV` (1.0 mV).
-- **Require `isCharging`**: raise only while charging is latched. When float clears charging (rise/slope ≤ 0), learn stops; `vFullMv` should already have tracked up during the charge window.
+- **No `isCharging` gate**: raise whenever a stable higher idle mean is observed. Slow or already-full packs can miss the 5 mV / 1 mV/min charge latch.
 
 **Ratchet**:
 
-- Raise only when `isCharging` and `mean − vFullMv > LEARN_MIN_DELTA_MV` (0.1 mV). The comparison uses the plain mean. `vFullMv` already includes the store pad, so a later mean must clear that padded anchor.
+- Raise only when a pack is present and `mean − vFullMv > LEARN_MIN_DELTA_MV` (0.1 mV). The comparison uses the plain mean. `vFullMv` already includes the store pad, so a later mean must clear that padded anchor.
 - When that gate passes, set `vFullMv` to `mean + LEARN_ANCHOR_PAD_MV` (1.5 mV) in one step. The pad is applied only on store, not added again on the next comparison. The 6-sample stdev check is the stability gate, so there is no per-update millivolt cap.
 - An anchor already saved without the pad is left as-is until the next accepted raise. It does not get 1.5 mV added on boot.
 - Floor at `VFULL_MV_MIN` (1500) only — **no soft upper clamp**; persist learned state; emit `[batt_full_learn] ...` on USB Serial + BLE serial (`SerialBLE_println`) and append the same line to `GET_LOGS`.
@@ -557,11 +557,43 @@ Board-to-board VMON readings at the same pack voltage vary, largely because of Z
 **Rationale**:
 
 - **Board variability**: Zener/divider spread moves the VMON reading at true 12.6 V by tens to >100 mV across boards; a fixed curve either never hits 100% or saturates early.
-- **Start low, ratchet up only while charging**: seed defaults to 1550 mV; an uncharged new unit must not treat mid-SOC idle volts as "full" within seconds of first samples. Without a charge latch, a low seed plus any upward step would climb the offset into the full plateau immediately.
-- **Slow-only step**: a former 25 mV "fast" window (first N flushes) raced the anchor on boot; always use 3 mV so calibration crawls during a real charge session.
-- **Charge gate**: learn follows the pack up while `isCharging` is true; after clear (flat/falling), no further raises — accepted tradeoff vs learning at pure float without a charger-detect GPIO.
+- **Start low, ratchet up on a stable higher idle mean**: seed defaults to 1550 mV. The 6-sample window, 1.0 mV stdev, 60 s post-load settle, and 1.5 mV store pad keep a noisy idle from racing the anchor.
+- **No charge gate**: a slow or already-full pack can miss `isCharging`. Learn still requires idle, settle, window, and stdev.
 - **Monotonic learn**: discharge, load sag, and brief ADC glitches must not pull the full point down.
 - **Mean over max**: with ~0.5–0.6 mV sample noise on a flat pack (about 1.8 mV peak to peak, window max about 0.6–1.1 mV above the mean), `max(window)` is the noisy high of that window. The comparison stays on the mean. Storing `mean + 1.5 mV` puts the anchor above that noise, so a later single sample usually stays under `vFullMv` and the corrected idle voltage stays at or under 12.6 V instead of tripping the 79% / still-calibrating cap. The next plain mean has to rise by about 1.6 mV before another raise is accepted, which this noise does not do.
 - **Minimum raise delta**: require `mean − vFullMv > 0.1 mV` before EEPROM write / `[batt_full_learn]` log. The 1.5 mV pad is not part of this comparison.
 - **Seed/max as BLE params**: service can tune initial optimism and hard ceiling without a rebuild; learned peak stays independent of material CSV so bag changes do not wipe board calibration.
 - **mV learn + volt offset**: learn the divider error in VMON mV; correct displayed/assess volts with an additive offset so learned full ↔ 12.6 V without rewriting material `battMvCalC` or stretching sag.
+
+## No-battery voltage path (`mv10`)
+
+`BATT_TEMP_ERR:OPEN` means no pack. That path does not use the 12.6 V shift.
+
+**Map**:
+
+- `V = 10.0 + (mv - mv10) * 0.01185`, then cap reported V at 14.7.
+- `k = 0.01185 V/mV` is shared. Do not use 5.545.
+- Seed `mv10` at 1500 mV so a fresh board reads high until it learns.
+- EEPROM schema 2 stores `mv10` beside `vFullMv`. Schema 1 keeps `vFullMv` and seeds `mv10`.
+
+**Learn**:
+
+- Idle `mv10` moves only from a stable 6-sample window, stdev at most 1.0 mV, after the 60 s post-load settle.
+- If that idle mean would report above 14.7 V, set `mv10 = (mean + 1.5 mV) - (14.7 - 10.0) / k`.
+- A brownout uses the RTC snapshot, not a post-reboot read. Stable idle needs the 6-sample window. Stable loaded needs heater high, failed reads within trim, and stdev at most 2.0 mV.
+- Brownout sets `mv10 = brownoutMv + (10.0 - 9.5) / k`. Do not store the raw 9.5 V mV as `mv10`.
+- A normal loaded pulse with no brownout does not set `mv10`.
+- While NTC is OPEN, do not update `vFullMv`.
+
+**Sag**:
+
+- Do not block flush, heater, or homing on the 10.0 V floor.
+- Keep the heater pulse and log loaded voltage.
+- Hardware brownout stops a collapsed rail. After reboot, log `brownout_low_power` and report error 2 without blocking the next flush.
+
+**One assess per homing start**: On the no-battery path, one assess is all it needs — if the check already passed, do not immediately check again (no duplicate pre-home pulse).
+
+**Bounds**:
+
+- 9.5 V brownout, 10.0 V anchor, 14.7 V cap.
+- Battery path keeps the 10.0 V floors and 12.6 V pin.

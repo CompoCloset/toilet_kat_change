@@ -32,8 +32,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
+if str(REPO_ROOT / "test") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "test"))
 
 from bleak import BleakScanner  # noqa: E402
+from test_main_loop_liveness import (  # noqa: E402
+    default_firmware_source,
+    firmware_release_blockers,
+    observe_main_loop,
+)
 
 from build_ota_regression_firmware import refresh_manifest_build_dates  # noqa: E402
 from get_ota_diag import find_device, report_visible_ble_scan  # noqa: E402
@@ -1195,6 +1202,27 @@ class OtaRegressionRunner:
             )
         self.log("=" * 72)
 
+        liveness_blockers = firmware_release_blockers(default_firmware_source())
+        if liveness_blockers:
+            for item in liveness_blockers:
+                self.failures.append(f"main-loop liveness: {item}")
+                self.log(f"MAIN LOOP LIVENESS FAIL: {item}")
+            report = RegressionReport(
+                run_id=self.run_id,
+                started_at=started_at,
+                ended_at=utc_now(),
+                passed=False,
+                dry_run=self.dry_run,
+                fast_mode=self.fast_mode,
+                auto_build=self.auto_build,
+                port=self.port,
+                address=self.address,
+                failures=self.failures,
+                metadata={"main_loop_liveness": "source_blocked"},
+            )
+            self.write_report(report)
+            return report
+
         if (
             self.start_from != "flash_factory"
             and not self.dry_run
@@ -1299,7 +1327,11 @@ class OtaRegressionRunner:
                         run_flash_sarah_factory(self.port, self.factory_merged)
                     else:
                         run_flash_factory(self.port, self.factory_spec.path, boot_slot="factory")
-                await self.heartbeat.sleep(12.0, phase="post_flash_factory")
+                with self._usb_port("main-loop liveness"):
+                    verdict = observe_main_loop(self.port)
+                self.log(f"[main-loop] {verdict.reason}")
+                if not verdict.passed:
+                    raise RuntimeError(f"main-loop liveness: {verdict.reason}")
             await self.assert_post_step_state(
                 "flash_factory",
                 "factory",

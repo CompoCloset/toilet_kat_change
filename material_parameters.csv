@@ -9,7 +9,7 @@ H,Heater On time,30,20
 continueFeeder,How long to feed the bag at the END of a flush,6,6
 maxOpeningTime,Max opening time,16.5,16.5
 typicalOpeningTime,Typical opening time,10,10
-MOTOR_CUT_TIME,Motor cut duration,0.5,0.5
+MOTOR_CUT_TIME,Motor cut duration,0.0,0.0
 CUT_MODE_HEAT_TIME,Additional heater time in cut mode,15,10
 postCoolingFanDuration,Fan duration before feed motors start in case 10,5,1
 preFeedFan,Fan duration before feed motor starts in case 1 and button 2,2,1.5

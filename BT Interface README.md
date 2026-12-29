@@ -59,7 +59,7 @@ The system supports 30 configurable parameters over BLE. Default values are set 
 | continueFeeder | How long to feed the bag at the END of a flush | seconds | 6.0 |
 | maxOpeningTime | Max opening time | seconds | 16.5 |
 | typicalOpeningTime | Typical opening time | seconds | 10 |
-| MOTOR_CUT_TIME | Motor cut duration | seconds | 0.5 |
+| MOTOR_CUT_TIME | Motor cut duration | seconds | 0.0 |
 | CUT_MODE_HEAT_TIME | Additional heater time in cut mode | seconds | 15.0 |
 | postCoolingFanDuration | Fan duration before feed motors start in case 10 | seconds | 5.0 |
 | preFeedFan | Fan duration before feed motor starts in case 1 and button 2 | seconds | 2.0 |
@@ -133,7 +133,7 @@ Parameters are saved in JSON format with all 30 parameters:
   "continueFeeder": 7.0,
   "maxOpeningTime": 16.5,
   "typicalOpeningTime": 10,
-  "MOTOR_CUT_TIME": 0.5,
+  "MOTOR_CUT_TIME": 0.0,
   "CUT_MODE_HEAT_TIME": 25.0,
   "postCoolingFanDuration": 5.0,
   "preFeedFan": 3.0,
