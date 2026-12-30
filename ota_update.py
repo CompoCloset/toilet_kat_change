@@ -52,6 +52,15 @@ PROGRESS_CONFIRM_TIMEOUT_S = 30.0
 # Host percent may lead the board's UPDATE_PROGRESS notifications by this much.
 # Past that, the transfer is aborted instead of sending the rest of the image.
 DEVICE_PROGRESS_MAX_LAG = 2
+# Factory firmware compares BLE payloads with Arduino String ==, which uses
+# strcmp and stops at the first NUL. A binary chunk such as
+# b"CHECK_VERSION\\0..." is treated as the version command and never written.
+OTA_CONTROL_COMMANDS = (
+    b"CHECK_VERSION",
+    b"PREPARE_UPDATE",
+    b"START_UPDATE",
+    b"FINALIZE_UPDATE",
+)
 
 class OTAUpdater:
     def __init__(
@@ -364,6 +373,30 @@ class OTAUpdater:
         return None
 
     @staticmethod
+    def _payload_misparsed_as_ota_control(chunk: bytes) -> bool:
+        """True when factory firmware would treat this firmware chunk as OTA control."""
+        if not chunk:
+            return False
+        # handleOTAChunk() keys SIZE/MD5 off the raw prefix, not a C string.
+        if chunk.startswith(b"SIZE") or chunk.startswith(b"MD5"):
+            return True
+        c_string = chunk.split(b"\x00", 1)[0].strip()
+        return c_string in OTA_CONTROL_COMMANDS
+
+    async def _write_firmware_payload(self, chunk: bytes) -> None:
+        """Write one firmware slice, splitting payloads factory firmware would steal."""
+        if len(chunk) > 1 and self._payload_misparsed_as_ota_control(chunk):
+            self.log(
+                f"[ota] splitting {len(chunk)}-byte chunk that factory firmware "
+                "would treat as an OTA command"
+            )
+            await self.client.write_gatt_char(UPDATE_CHARACTERISTIC_UUID, chunk[:1])
+            await asyncio.sleep(CHUNK_DELAY_S)
+            await self.client.write_gatt_char(UPDATE_CHARACTERISTIC_UUID, chunk[1:])
+            return
+        await self.client.write_gatt_char(UPDATE_CHARACTERISTIC_UUID, chunk)
+
+    @staticmethod
     def _is_link_dead(exc: Exception) -> bool:
         text = str(exc).lower()
         return any(
@@ -423,7 +456,7 @@ class OTAUpdater:
                     return False
                 chunk = firmware_data[bytes_sent:bytes_sent + chunk_size]
                 try:
-                    await self.client.write_gatt_char(UPDATE_CHARACTERISTIC_UUID, chunk)
+                    await self._write_firmware_payload(chunk)
                 except Exception as exc:
                     if self._is_link_dead(exc) or not self._require_connected("firmware_chunk"):
                         self._fail("firmware_transfer", str(exc))

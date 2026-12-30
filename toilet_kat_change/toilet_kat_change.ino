@@ -6491,8 +6491,10 @@ void handleOTAChunk(uint8_t* data, size_t length) {
   }
   otaLastChunkMillis = millis();
   
-  // Check if this is a metadata chunk (firmware size or MD5)
-  if (length >= 4 && data[0] == 'S' && data[1] == 'I' && data[2] == 'Z' && data[3] == 'E') {
+  // Check if this is a metadata chunk (firmware size or MD5).
+  // Require the "SIZE:" / "MD5:" form and a short payload so a firmware
+  // slice that happens to start with SIZE or MD5 is still written.
+  if (length >= 6 && length <= 16 && memcmp(data, "SIZE:", 5) == 0) {
     // Firmware size chunk: "SIZE:1234567"
     String sizeStr = String((char*)data + 5);
     firmware_size = sizeStr.toInt();
@@ -6500,20 +6502,18 @@ void handleOTAChunk(uint8_t* data, size_t length) {
     return;
   }
   
-  if (length >= 3 && data[0] == 'M' && data[1] == 'D' && data[2] == '5') {
+  if (length >= 36 && length <= 40 && memcmp(data, "MD5:", 4) == 0) {
     // MD5 chunk: "MD5:abcdef123456..."
-    if (length >= 20) { // "MD5:" + 32 hex chars = 36 bytes
-      String md5Str = String((char*)data + 4);
-      // Convert hex string to bytes
-      for (int i = 0; i < 16; i++) {
-        char hex[3] = {md5Str[i*2], md5Str[i*2+1], 0};
-        expected_md5[i] = strtol(hex, NULL, 16);
-      }
-      md5_received = true;
-      Serial.println("MD5 hash received");
-      setOTAState(OTA_VALIDATING, "md5 received");
-      publishOTAStatus("UPDATE_VALIDATING");
+    String md5Str = String((char*)data + 4);
+    // Convert hex string to bytes
+    for (int i = 0; i < 16; i++) {
+      char hex[3] = {md5Str[i*2], md5Str[i*2+1], 0};
+      expected_md5[i] = strtol(hex, NULL, 16);
     }
+    md5_received = true;
+    Serial.println("MD5 hash received");
+    setOTAState(OTA_VALIDATING, "md5 received");
+    publishOTAStatus("UPDATE_VALIDATING");
     return;
   }
   
@@ -9257,11 +9257,16 @@ void publishOTAErrorStatus(const char* reasonCode, const char* detail) {
   publishOTAStatus(status);
 }
 
+bool otaCommandEquals(const String& command, const char* expected) {
+  size_t expectedLen = strlen(expected);
+  return command.length() == expectedLen && memcmp(command.c_str(), expected, expectedLen) == 0;
+}
+
 bool isKnownOTACommand(const String& command) {
-  return command == "CHECK_VERSION" ||
-         command == "PREPARE_UPDATE" ||
-         command == "START_UPDATE" ||
-         command == "FINALIZE_UPDATE";
+  return otaCommandEquals(command, "CHECK_VERSION") ||
+         otaCommandEquals(command, "PREPARE_UPDATE") ||
+         otaCommandEquals(command, "START_UPDATE") ||
+         otaCommandEquals(command, "FINALIZE_UPDATE");
 }
 
 void handleOTACommand(const String& command) {

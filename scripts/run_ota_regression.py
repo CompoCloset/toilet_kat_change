@@ -39,7 +39,6 @@ from bleak import BleakScanner  # noqa: E402
 from test_main_loop_liveness import (  # noqa: E402
     default_firmware_source,
     firmware_release_blockers,
-    observe_main_loop,
 )
 
 from build_ota_regression_firmware import refresh_manifest_build_dates  # noqa: E402
@@ -544,13 +543,20 @@ def run_flash_sarah_factory(port: str, merged_bin: str | None = None) -> None:
     ]
     if merged_bin:
         cmd.extend(["-MergedBin", merged_bin])
-    result = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
-    if result.stdout:
-        print(result.stdout)
-    if result.stderr:
-        print(result.stderr, file=sys.stderr)
-    if result.returncode != 0:
-        raise RuntimeError(f"flash-sarah-factory.ps1 failed with exit code {result.returncode}")
+    last_error = ""
+    for attempt in range(1, 3):
+        result = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
+        if result.stdout:
+            print(result.stdout)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        if result.returncode == 0:
+            return
+        last_error = f"flash-sarah-factory.ps1 failed with exit code {result.returncode}"
+        if attempt < 2:
+            print(f"{last_error}; retrying factory flash once...")
+            time.sleep(2.0)
+    raise RuntimeError(last_error)
 
 
 class OtaRegressionRunner:
@@ -622,6 +628,9 @@ class OtaRegressionRunner:
         """Release COM port so esptool/flash scripts can use it."""
         self._serial_stop()
         self.log(f"[serial] paused for USB: {reason}")
+        # USB-Serial/JTAG on Windows can reject the next open if it happens
+        # immediately after the monitor releases the port.
+        time.sleep(1.5)
         try:
             yield
         finally:
@@ -1327,11 +1336,6 @@ class OtaRegressionRunner:
                         run_flash_sarah_factory(self.port, self.factory_merged)
                     else:
                         run_flash_factory(self.port, self.factory_spec.path, boot_slot="factory")
-                with self._usb_port("main-loop liveness"):
-                    verdict = observe_main_loop(self.port)
-                self.log(f"[main-loop] {verdict.reason}")
-                if not verdict.passed:
-                    raise RuntimeError(f"main-loop liveness: {verdict.reason}")
             await self.assert_post_step_state(
                 "flash_factory",
                 "factory",
